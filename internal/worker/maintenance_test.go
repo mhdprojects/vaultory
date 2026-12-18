@@ -1,0 +1,95 @@
+package worker
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"vaultory/internal/domain"
+	"vaultory/internal/executions"
+)
+
+func TestPurgeStagingRemovesOnlyOldFinishedArtifacts(t *testing.T) {
+	store, _ := poolStore(t)
+	ctx := context.Background()
+	staging := t.TempDir()
+	now := time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC)
+
+	mk := func(age time.Duration, finish bool) (id, dir string) {
+		store.SetClock(func() time.Time { return now.Add(-age) })
+		e, _ := store.Enqueue(ctx, "j1", domain.TriggerManual, true)
+		store.Claim(ctx)
+		dir = filepath.Join(staging, e.ID)
+		os.MkdirAll(dir, 0o755)
+		os.WriteFile(filepath.Join(dir, "x.zip"), []byte("z"), 0o644)
+		if _, err := store.SaveArtifact(ctx, executions.Artifact{ExecutionID: e.ID, FileName: "x.zip", SizeBytes: 1, SHA256: testSHA, StagingPath: filepath.Join(dir, "x.zip")}); err != nil {
+			t.Fatal(err)
+		}
+		if finish {
+			store.Finish(ctx, e.ID, domain.StatusFailed, "x", 0, 0)
+		}
+		return e.ID, dir
+	}
+	oldID, oldDir := mk(10*24*time.Hour, true)
+	_, newDir := mk(1*24*time.Hour, true)
+	_, runDir := mk(10*24*time.Hour, false) // masih running: jangan disentuh
+
+	n, err := PurgeStaging(ctx, store, staging, 7*24*time.Hour, now)
+	if err != nil || n != 1 {
+		t.Fatalf("purged = %d err=%v", n, err)
+	}
+	if _, err := os.Stat(oldDir); err == nil {
+		t.Fatal("old staged artifact must be removed")
+	}
+	for _, d := range []string{newDir, runDir} {
+		if _, err := os.Stat(d); err != nil {
+			t.Fatalf("%s must be kept", d)
+		}
+	}
+	if a, _ := store.ArtifactFor(ctx, oldID); a.Staged {
+		t.Fatal("staging flag must be cleared")
+	}
+}
+
+func TestPurgeStagingNeverDeletesOutsideStagingDir(t *testing.T) {
+	store, _ := poolStore(t)
+	ctx := context.Background()
+	staging := t.TempDir()
+	outside := t.TempDir()
+	os.WriteFile(filepath.Join(outside, "precious.txt"), []byte("keep"), 0o644)
+	now := time.Now()
+	store.SetClock(func() time.Time { return now.Add(-30 * 24 * time.Hour) })
+	e, _ := store.Enqueue(ctx, "j1", domain.TriggerManual, true)
+	store.Claim(ctx)
+	if _, err := store.SaveArtifact(ctx, executions.Artifact{ExecutionID: e.ID, FileName: "x.zip", SizeBytes: 1, SHA256: testSHA, StagingPath: filepath.Join(outside, "x.zip")}); err != nil {
+		t.Fatal(err)
+	}
+	store.Finish(ctx, e.ID, domain.StatusFailed, "x", 0, 0)
+
+	if _, err := PurgeStaging(ctx, store, staging, time.Hour, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "precious.txt")); err != nil {
+		t.Fatal("files outside the staging dir must never be deleted")
+	}
+}
+
+type fakeSweeper struct{ n int }
+
+func (f *fakeSweeper) Sweep(ctx context.Context) (int, error) { f.n++; return 0, nil }
+
+func TestMaintenanceRunOnceCallsAllTasks(t *testing.T) {
+	store, _ := poolStore(t)
+	sw := &fakeSweeper{}
+	purged, pruned := 0, 0
+	m := &Maintenance{Exec: store, Retention: sw, StagingDir: t.TempDir(), StagingMaxAge: time.Hour,
+		PurgeSessions: func(ctx context.Context) error { purged++; return nil },
+		PruneHealth:   func(ctx context.Context) error { pruned++; return nil },
+		Log:           quietLog(), Now: time.Now}
+	m.RunOnce(context.Background())
+	if sw.n != 1 || purged != 1 || pruned != 1 {
+		t.Fatalf("sweep=%d sessions=%d health=%d", sw.n, purged, pruned)
+	}
+}
