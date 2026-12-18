@@ -2791,13 +2791,7 @@ func (s *Scheduler) catchUp(ctx context.Context) {
 ```
 Test memanggil `s.trigger(ctx, job, "schedule")` dengan string literal; ini valid karena `domain.Trigger` adalah tipe string dan literal tak bertipe dapat dikonversi implisit.
 
-Tambahkan konstanta ke `internal/settings/settings.go`:
-```go
-const (
-	PolicyRunOnce = "run_once"
-	PolicySkip    = "skip"
-)
-```
+**Catatan:** konstanta `settings.PolicyRunOnce`/`settings.PolicySkip` (beserta `Store.MissedRunPolicy`/`Store.Timezone` dan validasi `Set`) SUDAH ada dari Plan 4a. Jangan didefinisikan ulang; langkah ini tidak perlu mengubah `internal/settings/settings.go`.
 
 - [ ] **Step 4: Jalankan test**
 
