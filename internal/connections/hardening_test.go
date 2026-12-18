@@ -6,8 +6,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-
-	"vaultory/internal/domain"
 )
 
 func TestStrictValidation(t *testing.T) {
@@ -24,6 +22,7 @@ func TestStrictValidation(t *testing.T) {
 		"pg db uri":    func(i *Input) { i.Database = "PostgreSQL://x" },
 		"db ctrl":      func(i *Input) { i.Database = "a\nb" },
 		"tooldir ctrl": func(i *Input) { i.ToolDir = "a\x00b" },
+		"tooldir rel":  func(i *Input) { i.ToolDir = "bin/tools" },
 		"neg port":     func(i *Input) { i.Port = -1 },
 	}
 	for name, m := range cases {
@@ -96,7 +95,7 @@ func TestUpdateDuplicateNameAndFKMapping(t *testing.T) {
 	if _, err := s.Update(ctx, b.ID, pgInput("a")); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("want ErrNameTaken, got %v", err)
 	}
-	// FK RESTRICT tanpa job yang terdaftar -> InUseError kosong (simulasi via trigger tidak perlu: pakai job lalu cek pesan)
+	// Delete dengan job terdaftar -> InUseError berisi nama job (jalur FK diuji di TestIsForeignKeyAndIsUnique).
 	db.Exec(`INSERT INTO backup_jobs(id,name,job_type,connection_id,created_at,updated_at) VALUES('j','J','database',?,'x','x')`, b.ID)
 	err := s.Delete(ctx, b.ID)
 	var in *InUseError
@@ -109,5 +108,4 @@ func TestUpdateDuplicateNameAndFKMapping(t *testing.T) {
 	if err := s.Delete(ctx, "nope"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("got %v", err)
 	}
-	_ = domain.Postgres
 }

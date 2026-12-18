@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -33,7 +34,17 @@ func bad(format string, a ...any) error { return &ValidationError{Msg: fmt.Sprin
 
 func hasControl(s string) bool { return strings.IndexFunc(s, unicode.IsControl) >= 0 }
 
-// normalize menerapkan default dan memvalidasi (fail-closed). requirePassword true saat create.
+// Normalize mengembalikan salinan Input yang sudah di-trim, diberi default, dan divalidasi
+// (fail-closed); Input pemanggil tidak diubah. Error berupa *ValidationError (membungkus ErrInvalid).
+// requirePassword true untuk create / test koneksi.
+func Normalize(in Input, requirePassword bool) (Input, error) {
+	if err := normalize(&in, requirePassword); err != nil {
+		return Input{}, err
+	}
+	return in, nil
+}
+
+// normalize menerapkan default dan memvalidasi in di tempat. requirePassword true saat create.
 func normalize(in *Input, requirePassword bool) error {
 	in.Name = strings.TrimSpace(in.Name)
 	if l := utf8.RuneCountInString(in.Name); l < 1 || l > 64 {
@@ -82,6 +93,9 @@ func normalize(in *Input, requirePassword bool) error {
 	}
 	if hasControl(in.ToolDir) {
 		return bad("tool_dir contains invalid characters")
+	}
+	if in.ToolDir != "" && !filepath.IsAbs(in.ToolDir) {
+		return bad("tool_dir must be an absolute path")
 	}
 	if requirePassword && in.Password == "" {
 		return bad("password is required")
@@ -256,6 +270,11 @@ func (s *Store) List(ctx context.Context) ([]Connection, error) {
 // Update: Password kosong mempertahankan password lama tanpa mendekripsinya, sehingga koneksi
 // dengan password tak terbaca tetap bisa diedit; isi Password untuk memperbaikinya. Menghapus
 // password tidak didukung. Berjalan dalam transaksi BEGIN IMMEDIATE.
+//
+// Semantik PUT (bukan PATCH): field yang kosong/nol direset ke default, bukan dipertahankan:
+// tls_mode kosong -> "disable", health_interval_seconds 0 -> 300, tool_dir kosong -> "" (tanpa
+// override), port 0 -> default tipe. Hanya password kosong dan health_enabled nil (keduanya
+// dipertahankan) yang bersifat "tidak diubah".
 func (s *Store) Update(ctx context.Context, id string, in Input) (Connection, error) {
 	if err := normalize(&in, false); err != nil {
 		return Connection{}, err
