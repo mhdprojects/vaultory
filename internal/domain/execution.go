@@ -20,7 +20,9 @@ func (s Status) Valid() bool {
 	return false
 }
 
-// Terminal: eksekusi tidak akan berjalan lagi kecuali di-requeue (retry upload).
+// Terminal means only "not queued and not running" (and a valid status). It does
+// NOT mean final: failed, partial and interrupted executions can be re-queued
+// (see CanTransition); only succeeded and cancelled are truly dead ends.
 func (s Status) Terminal() bool { return s.Valid() && s != StatusQueued && s != StatusRunning }
 
 // Transisi valid. partial/failed/interrupted → queued dipakai untuk retry upload (artifact di staging dipakai ulang).
@@ -32,6 +34,8 @@ var allowed = map[Status][]Status{
 	StatusInterrupted: {StatusQueued},
 }
 
+// CanTransition reports whether from -> to is a legal state change. Self
+// transitions and unknown statuses are always rejected.
 func CanTransition(from, to Status) bool {
 	for _, s := range allowed[from] {
 		if s == to {
@@ -62,3 +66,12 @@ const (
 	DestFailed    DestStatus = "failed"
 	DestSkipped   DestStatus = "skipped"
 )
+
+// Valid reports whether d is one of the known destination statuses.
+func (d DestStatus) Valid() bool {
+	switch d {
+	case DestPending, DestUploading, DestSucceeded, DestFailed, DestSkipped:
+		return true
+	}
+	return false
+}

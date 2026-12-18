@@ -5,17 +5,52 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"time"
+	_ "time/tzdata" // embed IANA database so LoadLocation works on Windows
 )
 
 const (
-	KeyMissedRunPolicy = "missed_run_policy" // "run_once" (default) | "skip"
-	KeyTimezone        = "default_timezone"
+	KeyMissedRunPolicy = "missed_run_policy" // PolicyRunOnce (default) | PolicySkip
+	KeyTimezone        = "default_timezone"  // IANA name, default "UTC"
+)
+
+const (
+	PolicyRunOnce = "run_once"
+	PolicySkip    = "skip"
+)
+
+const defaultTimezone = "UTC"
+
+var (
+	ErrUnknownKey   = errors.New("settings: unknown key")
+	ErrInvalidValue = errors.New("settings: invalid value")
 )
 
 type Store struct{ db *sql.DB }
 
 func New(db *sql.DB) *Store { return &Store{db: db} }
 
+func validate(key, value string) error {
+	switch key {
+	case KeyMissedRunPolicy:
+		if value != PolicyRunOnce && value != PolicySkip {
+			return fmt.Errorf("%w: %s must be %q or %q, got %q", ErrInvalidValue, key, PolicyRunOnce, PolicySkip, value)
+		}
+	case KeyTimezone:
+		if value == "" {
+			return fmt.Errorf("%w: %s must not be empty", ErrInvalidValue, key)
+		}
+		if _, err := time.LoadLocation(value); err != nil {
+			return fmt.Errorf("%w: %s: unknown timezone %q", ErrInvalidValue, key, value)
+		}
+	default:
+		return fmt.Errorf("%w: %q", ErrUnknownKey, key)
+	}
+	return nil
+}
+
+// Get returns the stored value, or def if the key is unset (or unknown).
 func (s *Store) Get(ctx context.Context, key, def string) (string, error) {
 	var v string
 	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
@@ -25,8 +60,22 @@ func (s *Store) Get(ctx context.Context, key, def string) (string, error) {
 	return v, err
 }
 
+// Set validates and upserts a known setting.
 func (s *Store) Set(ctx context.Context, key, value string) error {
+	if err := validate(key, value); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
 	return err
+}
+
+// MissedRunPolicy returns the catch-up policy (default PolicyRunOnce).
+func (s *Store) MissedRunPolicy(ctx context.Context) (string, error) {
+	return s.Get(ctx, KeyMissedRunPolicy, PolicyRunOnce)
+}
+
+// Timezone returns the default IANA timezone (default "UTC").
+func (s *Store) Timezone(ctx context.Context) (string, error) {
+	return s.Get(ctx, KeyTimezone, defaultTimezone)
 }

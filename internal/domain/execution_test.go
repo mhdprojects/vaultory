@@ -2,45 +2,96 @@ package domain
 
 import "testing"
 
-func TestCanTransition(t *testing.T) {
-	ok := [][2]Status{
-		{StatusQueued, StatusRunning}, {StatusQueued, StatusCancelled}, {StatusQueued, StatusFailed},
-		{StatusRunning, StatusSucceeded}, {StatusRunning, StatusPartial}, {StatusRunning, StatusFailed},
-		{StatusRunning, StatusCancelled}, {StatusRunning, StatusInterrupted},
-		{StatusPartial, StatusQueued}, {StatusFailed, StatusQueued}, {StatusInterrupted, StatusQueued},
+var allStatuses = []Status{
+	StatusQueued, StatusRunning, StatusSucceeded, StatusPartial,
+	StatusFailed, StatusCancelled, StatusInterrupted,
+}
+
+func TestCanTransitionMatrix(t *testing.T) {
+	want := map[Status][]Status{
+		StatusQueued:      {StatusRunning, StatusCancelled, StatusFailed},
+		StatusRunning:     {StatusSucceeded, StatusPartial, StatusFailed, StatusCancelled, StatusInterrupted},
+		StatusSucceeded:   {},
+		StatusPartial:     {StatusQueued},
+		StatusFailed:      {StatusQueued},
+		StatusCancelled:   {},
+		StatusInterrupted: {StatusQueued},
 	}
-	for _, p := range ok {
-		if !CanTransition(p[0], p[1]) {
-			t.Errorf("%s -> %s must be allowed", p[0], p[1])
+	if len(want) != len(allStatuses) {
+		t.Fatalf("matrix covers %d statuses, want %d", len(want), len(allStatuses))
+	}
+	for _, from := range allStatuses {
+		allowedSet := map[Status]bool{}
+		for _, to := range want[from] {
+			allowedSet[to] = true
 		}
-	}
-	bad := [][2]Status{
-		{StatusSucceeded, StatusQueued}, {StatusSucceeded, StatusRunning}, {StatusCancelled, StatusQueued},
-		{StatusQueued, StatusSucceeded}, {StatusQueued, StatusPartial}, {StatusRunning, StatusQueued},
-		{StatusFailed, StatusRunning}, {StatusPartial, StatusSucceeded},
-	}
-	for _, p := range bad {
-		if CanTransition(p[0], p[1]) {
-			t.Errorf("%s -> %s must be rejected", p[0], p[1])
+		for _, to := range allStatuses {
+			if got := CanTransition(from, to); got != allowedSet[to] {
+				t.Errorf("CanTransition(%s -> %s) = %v, want %v", from, to, got, allowedSet[to])
+			}
 		}
 	}
 }
 
-func TestTerminalAndValid(t *testing.T) {
-	for _, s := range []Status{StatusSucceeded, StatusPartial, StatusFailed, StatusCancelled, StatusInterrupted} {
-		if !s.Terminal() {
-			t.Errorf("%s must be terminal", s)
+func TestCanTransitionInvalidStatuses(t *testing.T) {
+	bogus := []Status{"", "weird", "QUEUED", " queued"}
+	for _, b := range bogus {
+		for _, s := range allStatuses {
+			if CanTransition(b, s) {
+				t.Errorf("CanTransition(%q -> %s) must be false", b, s)
+			}
+			if CanTransition(s, b) {
+				t.Errorf("CanTransition(%s -> %q) must be false", s, b)
+			}
+		}
+		if CanTransition(b, b) {
+			t.Errorf("CanTransition(%q -> %q) must be false", b, b)
 		}
 	}
-	for _, s := range []Status{StatusQueued, StatusRunning} {
-		if s.Terminal() {
-			t.Errorf("%s must not be terminal", s)
+}
+
+func TestStatusValidTerminalAgree(t *testing.T) {
+	nonTerminal := map[Status]bool{StatusQueued: true, StatusRunning: true}
+	for _, s := range allStatuses {
+		if !s.Valid() {
+			t.Errorf("%s must be valid", s)
+		}
+		if got := s.Terminal(); got == nonTerminal[s] {
+			t.Errorf("%s Terminal() = %v", s, got)
 		}
 	}
-	if !StatusQueued.Valid() || Status("weird").Valid() {
-		t.Error("Valid wrong")
+	for _, b := range []Status{"", "weird", "QUEUED"} {
+		if b.Valid() {
+			t.Errorf("%q must be invalid", b)
+		}
+		if b.Terminal() {
+			t.Errorf("invalid %q must not be terminal", b)
+		}
 	}
-	if !TriggerManual.Valid() || Trigger("x").Valid() {
-		t.Error("Trigger.Valid wrong")
+}
+
+func TestTriggerValid(t *testing.T) {
+	for _, tr := range []Trigger{TriggerManual, TriggerSchedule, TriggerRetry} {
+		if !tr.Valid() {
+			t.Errorf("%s must be valid", tr)
+		}
+	}
+	for _, tr := range []Trigger{"", "x", "MANUAL"} {
+		if tr.Valid() {
+			t.Errorf("%q must be invalid", tr)
+		}
+	}
+}
+
+func TestDestStatusValid(t *testing.T) {
+	for _, d := range []DestStatus{DestPending, DestUploading, DestSucceeded, DestFailed, DestSkipped} {
+		if !d.Valid() {
+			t.Errorf("%s must be valid", d)
+		}
+	}
+	for _, d := range []DestStatus{"", "weird", "PENDING", "queued"} {
+		if d.Valid() {
+			t.Errorf("%q must be invalid", d)
+		}
 	}
 }
