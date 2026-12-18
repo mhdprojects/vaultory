@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 
 	"vaultory/internal/storage"
@@ -30,7 +31,19 @@ type Config struct {
 	BasePath string `json:"base_path"`
 }
 
-type Provider struct{ base string }
+type Provider struct {
+	base string
+	// renameMu menyerialkan langkah rename untuk path akhir yang sama (kunci: path penuh bersih).
+	renameMu sync.Map // string -> *sync.Mutex
+}
+
+// lockFinal mengunci path akhir dan mengembalikan fungsi pembuka kunci.
+func (p *Provider) lockFinal(full string) func() {
+	m, _ := p.renameMu.LoadOrStore(filepath.Clean(full), new(sync.Mutex))
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
 
 // reservedWin adalah nama device Windows yang tidak boleh dipakai sebagai segmen (dengan/tanpa ekstensi).
 func reservedWin(seg string) bool {
@@ -224,7 +237,10 @@ func (p *Provider) Upload(ctx context.Context, key string, r io.Reader, size int
 		os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, full); err != nil {
+	unlock := p.lockFinal(full)
+	err = renameReplace(tmp, full)
+	unlock()
+	if err != nil {
 		os.Remove(tmp)
 		return err
 	}
