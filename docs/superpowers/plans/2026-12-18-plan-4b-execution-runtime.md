@@ -2252,6 +2252,10 @@ func Recover(ctx context.Context, store *executions.Store, now time.Time, log *s
 			store.AddLog(ctx, id, "info", "", "recovered after restart: resuming upload from staged artifact")
 		case errors.Is(err, executions.ErrNoArtifact), errors.Is(err, executions.ErrInvalidTransition):
 			store.AddLog(ctx, id, "warn", "", "interrupted by restart; no staged artifact to resume, run the job again")
+		case errors.Is(err, executions.ErrOverlap):
+			// job melarang overlap dan sudah ada eksekusi queued/running: biarkan run tetap interrupted
+			log.Warn("recover execution skipped: job already has an active execution", "execution", id)
+			store.AddLog(ctx, id, "warn", "", "interrupted by restart; job already has a queued or running execution, run the job again")
 		default:
 			log.Error("recover execution", "execution", id, "error", err)
 		}

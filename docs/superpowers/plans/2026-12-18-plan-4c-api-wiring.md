@@ -483,12 +483,14 @@ func mapStoreError(w http.ResponseWriter, r *http.Request, err error) {
 			jobNames = []string{}
 		}
 		writeErrorDetails(w, r, http.StatusConflict, "in_use", connections.UserMessage(err), map[string]any{"jobs": jobNames})
-	case errors.Is(err, connections.ErrNotFound), errors.Is(err, jobs.ErrNotFound), errors.Is(err, executions.ErrNotFound):
+	case errors.Is(err, connections.ErrNotFound), errors.Is(err, jobs.ErrNotFound), errors.Is(err, executions.ErrNotFound), errors.Is(err, executions.ErrJobNotFound):
 		writeError(w, r, http.StatusNotFound, "not_found", "resource not found")
 	case errors.Is(err, connections.ErrNameTaken), errors.Is(err, jobs.ErrNameTaken):
 		writeError(w, r, http.StatusConflict, "name_taken", "name already in use")
 	case errors.Is(err, jobs.ErrBusy):
 		writeError(w, r, http.StatusConflict, "busy", "job has queued or running executions")
+	case errors.Is(err, executions.ErrInvalidInput):
+		writeError(w, r, http.StatusUnprocessableEntity, "validation", "invalid request parameter")
 	case errors.Is(err, executions.ErrOverlap):
 		writeError(w, r, http.StatusConflict, "overlap", "job already has a queued or running execution")
 	case errors.Is(err, executions.ErrNoArtifact):
