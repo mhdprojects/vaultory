@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -54,6 +55,41 @@ func TestSetupValidation(t *testing.T) {
 	}
 	if _, _, err := svc.Setup(ctx, "admin", "short"); !errors.Is(err, ErrInvalidInput) {
 		t.Errorf("short password: %v", err)
+	}
+}
+
+func TestLoginRateLimitHoldsUnderConcurrency(t *testing.T) {
+	svc := newService(t) // limiter max=3
+	ctx := context.Background()
+	svc.Setup(ctx, "admin", "a-long-password")
+
+	const n = 12
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, err := svc.Login(ctx, "7.7.7.7", "admin", "wrong-password")
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	var limited, invalid int
+	for err := range errs {
+		switch {
+		case errors.Is(err, ErrRateLimited):
+			limited++
+		case errors.Is(err, ErrInvalidCredentials):
+			invalid++
+		default:
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if invalid > 3 || limited < n-3 {
+		t.Fatalf("rate limit bypassed: %d verified (want <= 3), %d rate-limited (want >= %d)", invalid, limited, n-3)
 	}
 }
 

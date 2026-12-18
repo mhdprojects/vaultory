@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,6 +25,13 @@ type Service struct {
 	limiter   *Limiter
 	ttl       time.Duration
 	dummyHash string // dipakai agar waktu login user tak dikenal mirip user valid
+
+	// loginMu serializes the check -> verify -> record sequence in Login.
+	// Without it, concurrent attempts from one key would all pass Allowed
+	// before any Fail is recorded (bypassing the rate limit), and each would
+	// allocate Argon2 memory in parallel. Serializing logins is acceptable
+	// for a single-admin tool.
+	loginMu sync.Mutex
 }
 
 func NewService(store *Store, limiter *Limiter, ttl time.Duration) *Service {
@@ -59,26 +67,39 @@ func (s *Service) Setup(ctx context.Context, username, password string) (User, s
 }
 
 func (s *Service) Login(ctx context.Context, ip, username, password string) (User, string, error) {
+	u, err := s.checkCredentials(ctx, ip, username, password)
+	if err != nil {
+		return User{}, "", err
+	}
+	tok, err := s.store.CreateSession(ctx, u.ID, s.ttl)
+	return u, tok, err
+}
+
+// checkCredentials runs the rate-limit check, password verification and
+// failure/success recording as one critical section (see loginMu).
+func (s *Service) checkCredentials(ctx context.Context, ip, username, password string) (User, error) {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+
 	if !s.limiter.Allowed(ip) {
-		return User{}, "", ErrRateLimited
+		return User{}, ErrRateLimited
 	}
 	u, hash, err := s.store.UserByUsername(ctx, strings.TrimSpace(username))
 	if errors.Is(err, ErrNotFound) {
 		VerifyPassword(password, s.dummyHash)
 		s.limiter.Fail(ip)
-		return User{}, "", ErrInvalidCredentials
+		return User{}, ErrInvalidCredentials
 	}
 	if err != nil {
-		return User{}, "", err
+		return User{}, err
 	}
 	ok, err := VerifyPassword(password, hash)
 	if err != nil || !ok {
 		s.limiter.Fail(ip)
-		return User{}, "", ErrInvalidCredentials
+		return User{}, ErrInvalidCredentials
 	}
 	s.limiter.Reset(ip)
-	tok, err := s.store.CreateSession(ctx, u.ID, s.ttl)
-	return u, tok, err
+	return u, nil
 }
 
 func (s *Service) Logout(ctx context.Context, token string) error {
