@@ -41,7 +41,13 @@ type Provider struct {
 	bucket   string
 	prefix   string
 	endpoint string
+	partSize int64 // 0 = defaultPartSize; field ini ada agar tes dapat memakai part kecil
 }
+
+const (
+	defaultPartSize = 16 << 20
+	abortTimeout    = 30 * time.Second
+)
 
 var accountIDRe = regexp.MustCompile(`^[A-Za-z0-9]+$`)
 
@@ -92,10 +98,14 @@ func NewR2(c R2Config, sec storage.Secrets) (*Provider, error) {
 	if c.Bucket == "" {
 		return nil, errors.New("r2: bucket is required")
 	}
-	return newProvider("auto", fmt.Sprintf("https://%s.r2.cloudflarestorage.com", c.AccountID), false, c.Bucket, c.Prefix, sec)
+	return newProvider("auto", fmt.Sprintf("https://%s.r2.cloudflarestorage.com", c.AccountID), true, c.Bucket, c.Prefix, sec)
 }
 
 func newProvider(region, endpoint string, pathStyle bool, bucket, prefix string, sec storage.Secrets) (*Provider, error) {
+	// Endpoint kustom (MinIO, R2, host loopback, dll.) selalu memakai path-style: virtual-host butuh DNS wildcard.
+	if endpoint != "" {
+		pathStyle = true
+	}
 	if sec.AccessKey == "" || sec.SecretKey == "" {
 		return nil, errors.New("access key and secret key are required")
 	}
@@ -105,10 +115,12 @@ func newProvider(region, endpoint string, pathStyle bool, bucket, prefix string,
 	}
 	httpClient := &http.Client{Transport: &http.Transport{
 		// Proxy sengaja nil: SafeDialer hanya efektif bila dial langsung ke tujuan. TLS verify tidak pernah dimatikan.
-		Proxy:               nil,
-		DialContext:         storage.SafeDialer(15 * time.Second).DialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-		IdleConnTimeout:     60 * time.Second,
+		Proxy:                 nil,
+		DialContext:           storage.SafeDialer(15 * time.Second).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
 	}}
 	cfg := aws.Config{
 		Region:      region,
@@ -168,16 +180,68 @@ func (p *Provider) Upload(ctx context.Context, key string, r io.Reader, size int
 	if err != nil {
 		return err
 	}
+	partSize := p.partSize
+	if partSize == 0 {
+		partSize = defaultPartSize
+	}
+	// LeavePartsOnError: abort bawaan SDK memakai ctx upload, sehingga gagal saat dibatalkan dan
+	// multipart upload yatim tertinggal di server. Abort dilakukan sendiri di bawah dengan ctx terpisah.
 	up := manager.NewUploader(p.client, func(u *manager.Uploader) {
-		u.PartSize = 16 << 20
+		u.PartSize = partSize
 		u.Concurrency = 3
+		u.LeavePartsOnError = true
 	})
+	body := &countingReader{r: storage.CtxReader(ctx, r), size: size}
+	fullKey := p.fullKey(k)
 	_, err = up.Upload(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(p.bucket),
-		Key:    aws.String(p.fullKey(k)),
-		Body:   storage.CtxReader(ctx, r),
+		Key:    aws.String(fullKey),
+		Body:   body,
 	})
-	return err
+	if err != nil {
+		var mf manager.MultiUploadFailure
+		if errors.As(err, &mf) && mf.UploadID() != "" {
+			p.abortMultipart(ctx, fullKey, mf.UploadID())
+		}
+		return err
+	}
+	if size >= 0 && body.n != size {
+		p.cleanupObject(ctx, fullKey)
+		return fmt.Errorf("objstore: size mismatch: uploaded %d bytes, expected %d", body.n, size)
+	}
+	return nil
+}
+
+// abortMultipart membatalkan multipart upload dengan ctx yang tidak ikut dibatalkan (best-effort).
+func (p *Provider) abortMultipart(ctx context.Context, fullKey, uploadID string) {
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+	defer cancel()
+	_, _ = p.client.AbortMultipartUpload(actx, &s3.AbortMultipartUploadInput{
+		Bucket: aws.String(p.bucket), Key: aws.String(fullKey), UploadId: aws.String(uploadID),
+	})
+}
+
+// cleanupObject menghapus objek yang sudah terunggah tetapi tidak valid (best-effort).
+func (p *Provider) cleanupObject(ctx context.Context, fullKey string) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+	defer cancel()
+	_, _ = p.client.DeleteObject(dctx, &s3.DeleteObjectInput{Bucket: aws.String(p.bucket), Key: aws.String(fullKey)})
+}
+
+// countingReader menghitung byte yang dibaca dan gagal lebih awal bila melebihi size (size < 0 = tanpa batas).
+type countingReader struct {
+	r    io.Reader
+	size int64
+	n    int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	if c.size >= 0 && c.n > c.size {
+		return n, fmt.Errorf("objstore: size mismatch: body exceeds expected %d bytes", c.size)
+	}
+	return n, err
 }
 
 func (p *Provider) Stat(ctx context.Context, key string) (storage.Object, error) {
