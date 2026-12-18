@@ -117,3 +117,20 @@ func TestFactoryBuildsFTP(t *testing.T) {
 		t.Error("invalid config must return nil interface and error")
 	}
 }
+
+func TestFactoryBuildsGDrive(t *testing.T) {
+	f := NewFactory()
+	acc := Account{Provider: ProviderGDrive, Config: raw(`{"client_id":"cid"}`), Secrets: storage.Secrets{ClientSecret: "cs"}}
+	if p, err := f.Build(context.Background(), acc); err != nil || p == nil {
+		t.Fatalf("gdrive without refresh token must build (no I/O): %v", err)
+	}
+	acc.Secrets = storage.Secrets{}
+	if p, err := f.Build(context.Background(), acc); err == nil || p != nil {
+		t.Fatal("gdrive without client_secret must fail with nil provider")
+	}
+	acc.Secrets = storage.Secrets{ClientSecret: "cs"}
+	acc.Config = raw(`{"client_id":"cid","folder_id":"x"}`)
+	if _, err := f.Build(context.Background(), acc); err == nil {
+		t.Fatal("unknown field must fail")
+	}
+}

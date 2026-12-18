@@ -10,6 +10,7 @@ import (
 
 	"vaultory/internal/storage"
 	"vaultory/internal/storage/ftp"
+	"vaultory/internal/storage/gdrive"
 	"vaultory/internal/storage/local"
 	"vaultory/internal/storage/objstore"
 	"vaultory/internal/storage/sftp"
@@ -89,6 +90,16 @@ func (Factory) Build(ctx context.Context, a Account) (storage.Provider, error) {
 			return nil, err
 		}
 		p, err := ftp.New(c, a.Secrets)
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
+	case ProviderGDrive:
+		var c gdrive.Config
+		if err := strictDecode(a.Config, &c); err != nil {
+			return nil, err
+		}
+		p, err := gdrive.New(c, a.Secrets)
 		if err != nil {
 			return nil, err
 		}

@@ -26,7 +26,7 @@ func newStore(t *testing.T) (*Store, *sql.DB) {
 	return NewStore(db, box), db
 }
 
-func gdrive(name, token string) Input {
+func gdriveInput(name, token string) Input {
 	return Input{Name: name, Provider: ProviderGDrive, Config: raw(`{"client_id":"cid"}`),
 		Secrets: storage.Secrets{ClientSecret: "cs-" + name, RefreshToken: token}}
 }
@@ -34,11 +34,11 @@ func gdrive(name, token string) Input {
 func TestMultipleAccountsSameProvider(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
-	a1, err := s.Create(ctx, gdrive("gdrive-1", "tok1"))
+	a1, err := s.Create(ctx, gdriveInput("gdrive-1", "tok1"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	a2, err := s.Create(ctx, gdrive("gdrive-2", "tok2"))
+	a2, err := s.Create(ctx, gdriveInput("gdrive-2", "tok2"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestMultipleAccountsSameProvider(t *testing.T) {
 
 func TestSecretsAreEncryptedAtRest(t *testing.T) {
 	s, db := newStore(t)
-	if _, err := s.Create(context.Background(), gdrive("g", "super-refresh-token")); err != nil {
+	if _, err := s.Create(context.Background(), gdriveInput("g", "super-refresh-token")); err != nil {
 		t.Fatal(err)
 	}
 	var enc, cfg string
@@ -81,8 +81,8 @@ func TestEmptySecretsStoredEmpty(t *testing.T) {
 func TestDuplicateNameRejected(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
-	s.Create(ctx, gdrive("same", "a"))
-	if _, err := s.Create(ctx, gdrive("same", "b")); !errors.Is(err, ErrNameTaken) {
+	s.Create(ctx, gdriveInput("same", "a"))
+	if _, err := s.Create(ctx, gdriveInput("same", "b")); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("want ErrNameTaken, got %v", err)
 	}
 }
@@ -90,7 +90,7 @@ func TestDuplicateNameRejected(t *testing.T) {
 func TestUpdateKeepsBlankSecretsAndRenames(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
-	a, _ := s.Create(ctx, gdrive("g", "keep-me"))
+	a, _ := s.Create(ctx, gdriveInput("g", "keep-me"))
 
 	in := Input{Name: "g-renamed", Provider: ProviderGDrive, Config: raw(`{"client_id":"new-cid"}`),
 		Secrets: storage.Secrets{ClientSecret: "new-cs"}}
@@ -113,7 +113,7 @@ func TestUpdateKeepsBlankSecretsAndRenames(t *testing.T) {
 func TestUpdateCannotChangeProvider(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
-	a, _ := s.Create(ctx, gdrive("g", "t"))
+	a, _ := s.Create(ctx, gdriveInput("g", "t"))
 	_, err := s.Update(ctx, a.ID, Input{Name: "g", Provider: ProviderS3, Config: raw(`{}`)})
 	if err == nil {
 		t.Fatal("changing provider must fail")
@@ -123,7 +123,7 @@ func TestUpdateCannotChangeProvider(t *testing.T) {
 func TestDeleteBlockedWhenUsedByJob(t *testing.T) {
 	s, db := newStore(t)
 	ctx := context.Background()
-	a, _ := s.Create(ctx, gdrive("g", "t"))
+	a, _ := s.Create(ctx, gdriveInput("g", "t"))
 	db.Exec(`INSERT INTO backup_jobs(id,name,job_type,files_config_json,created_at,updated_at) VALUES('j1','Nightly','files','{"paths":["/x"]}','x','x')`)
 	db.Exec(`INSERT INTO backup_job_destinations(job_id,account_id) VALUES('j1',?)`, a.ID)
 
@@ -144,7 +144,7 @@ func TestDeleteBlockedWhenUsedByJob(t *testing.T) {
 func TestRecordTest(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
-	a, _ := s.Create(ctx, gdrive("g", "t"))
+	a, _ := s.Create(ctx, gdriveInput("g", "t"))
 	if err := s.RecordTest(ctx, a.ID, false, "auth failed"); err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestNoPlaintextSecretsInDBOrJSON(t *testing.T) {
 func TestDeleteBlockedByExecutionHistory(t *testing.T) {
 	s, db := newStore(t)
 	ctx := context.Background()
-	a, _ := s.Create(ctx, gdrive("g", "t"))
+	a, _ := s.Create(ctx, gdriveInput("g", "t"))
 	mustExec(t, db, `INSERT INTO backup_jobs(id,name,job_type,files_config_json,created_at,updated_at) VALUES('j1','Nightly','files','{"paths":["/x"]}','x','x')`)
 	mustExec(t, db, `INSERT INTO backup_executions(id,job_id,trigger_type,status,queued_at) VALUES('e1','j1','manual','succeeded','x')`)
 	mustExec(t, db, `INSERT INTO execution_destinations(id,execution_id,account_id,object_key,status) VALUES('d1','e1',?, 'k','succeeded')`, a.ID)
@@ -228,7 +228,7 @@ func mustExec(t *testing.T, db *sql.DB, q string, args ...any) {
 func TestValidation(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
-	good, err := s.Create(ctx, gdrive("ok", "t"))
+	good, err := s.Create(ctx, gdriveInput("ok", "t"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestValidation(t *testing.T) {
 func TestUpdateProviderChangeSentinel(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
-	a, _ := s.Create(ctx, gdrive("g", "t"))
+	a, _ := s.Create(ctx, gdriveInput("g", "t"))
 	_, err := s.Update(ctx, a.ID, Input{Name: "g", Provider: ProviderS3, Config: raw(`{"a":1}`)})
 	if !errors.Is(err, ErrProviderChange) || !errors.Is(err, ErrInvalid) {
 		t.Fatalf("want ErrProviderChange wrapping ErrInvalid, got %v", err)
@@ -270,9 +270,9 @@ func TestUpdateProviderChangeSentinel(t *testing.T) {
 func TestUpdateDuplicateName(t *testing.T) {
 	s, _ := newStore(t)
 	ctx := context.Background()
-	s.Create(ctx, gdrive("one", "t"))
-	b, _ := s.Create(ctx, gdrive("two", "t"))
-	if _, err := s.Update(ctx, b.ID, gdrive("one", "")); !errors.Is(err, ErrNameTaken) {
+	s.Create(ctx, gdriveInput("one", "t"))
+	b, _ := s.Create(ctx, gdriveInput("two", "t"))
+	if _, err := s.Update(ctx, b.ID, gdriveInput("one", "")); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("want ErrNameTaken, got %v", err)
 	}
 }
@@ -280,8 +280,8 @@ func TestUpdateDuplicateName(t *testing.T) {
 func TestListToleratesCorruptSecrets(t *testing.T) {
 	s, db := newStore(t)
 	ctx := context.Background()
-	s.Create(ctx, gdrive("a-good", "t"))
-	bad, _ := s.Create(ctx, gdrive("b-bad", "t"))
+	s.Create(ctx, gdriveInput("a-good", "t"))
+	bad, _ := s.Create(ctx, gdriveInput("b-bad", "t"))
 	mustExec(t, db, `UPDATE storage_accounts SET secrets_enc='v1:corrupt!!' WHERE id=?`, bad.ID)
 	list, err := s.List(ctx)
 	if err != nil || len(list) != 2 {
