@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"sync"
 	"time"
 
 	"vaultory/internal/accounts"
+	"vaultory/internal/domain"
 	"vaultory/internal/executions"
 	"vaultory/internal/jobs"
 	"vaultory/internal/storage"
@@ -14,6 +17,10 @@ import (
 
 // maxDeletesPerRun membatasi pekerjaan satu Apply; sisanya diproses pada putaran berikutnya.
 const maxDeletesPerRun = 500
+
+// defaultDeleteTimeout membatasi satu panggilan Provider.Delete agar provider yang menggantung tidak
+// menahan Apply (dan kunci per-job) tanpa batas.
+const defaultDeleteTimeout = 60 * time.Second
 
 type Candidate struct {
 	DestID      string    `json:"destination_id"`
@@ -29,22 +36,53 @@ type Result struct {
 	Errors  []string `json:"errors"`
 }
 
+// Plan adalah hasil pratinjau lengkap. Candidates berurutan terlama dulu (urutan yang sama dengan Apply);
+// Apply hanya memproses Limit pertama, sisanya pada putaran berikutnya (Truncated = Total > Limit).
+type Plan struct {
+	Candidates []Candidate `json:"candidates"`
+	Total      int         `json:"total"`
+	Limit      int         `json:"limit"`
+	Truncated  bool        `json:"truncated"`
+}
+
 type Service struct {
-	exec     *executions.Store
-	jobs     *jobs.Store
-	accounts *accounts.Store
-	factory  accounts.ProviderFactory
-	now      func() time.Time
+	exec          *executions.Store
+	jobs          *jobs.Store
+	accounts      *accounts.Store
+	factory       accounts.ProviderFactory
+	now           func() time.Time
+	deleteTimeout time.Duration
+
+	mu    sync.Mutex
+	locks map[string]chan struct{} // kunci single-flight per job (kapasitas 1)
 }
 
 func NewService(exec *executions.Store, jobsStore *jobs.Store, acc *accounts.Store, factory accounts.ProviderFactory) *Service {
-	return &Service{exec: exec, jobs: jobsStore, accounts: acc, factory: factory, now: time.Now}
+	return &Service{exec: exec, jobs: jobsStore, accounts: acc, factory: factory, now: time.Now,
+		deleteTimeout: defaultDeleteTimeout, locks: map[string]chan struct{}{}}
 }
 
 func (s *Service) SetClock(f func() time.Time) { s.now = f }
 
 func policyOf(j jobs.Job) Policy {
 	return Policy{KeepLast: j.RetentionKeepLast, KeepDays: j.RetentionKeepDays}
+}
+
+// lockJob menserialkan Apply pada job yang sama; panggilan kedua menunggu (atau berhenti bila ctx batal).
+func (s *Service) lockJob(ctx context.Context, jobID string) (func(), error) {
+	s.mu.Lock()
+	ch, ok := s.locks[jobID]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		s.locks[jobID] = ch
+	}
+	s.mu.Unlock()
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // candidates mengelompokkan objek sukses per akun, lalu menerapkan kebijakan per kelompok.
@@ -84,10 +122,18 @@ func (s *Service) candidates(ctx context.Context, j jobs.Job) ([]Candidate, erro
 				ObjectKey: o.ObjectKey, Created: o.Created})
 		}
 	}
+	// Terlama dulu: bila batas per putaran berlaku, objek paling tua dihapus lebih dulu. Deterministik.
+	sort.SliceStable(out, func(i, k int) bool {
+		if !out[i].Created.Equal(out[k].Created) {
+			return out[i].Created.Before(out[k].Created)
+		}
+		return out[i].DestID < out[k].DestID
+	})
 	return out, nil
 }
 
-// Preview (dry-run) mengembalikan objek yang akan dihapus tanpa menghapus apa pun.
+// Preview (dry-run) mengembalikan semua objek yang akan dihapus (terlama dulu) tanpa menghapus apa pun.
+// Perhatikan: Apply hanya memproses maxDeletesPerRun pertama; gunakan PreviewPlan untuk mengetahuinya.
 func (s *Service) Preview(ctx context.Context, jobID string) ([]Candidate, error) {
 	j, err := s.jobs.Get(ctx, jobID)
 	if err != nil {
@@ -96,9 +142,27 @@ func (s *Service) Preview(ctx context.Context, jobID string) ([]Candidate, error
 	return s.candidates(ctx, j)
 }
 
-// Apply menghapus kandidat (maks maxDeletesPerRun per panggilan). Kegagalan satu objek dicatat dan tidak
+// PreviewPlan seperti Preview, ditambah total dan penanda apakah batas per putaran berlaku.
+func (s *Service) PreviewPlan(ctx context.Context, jobID string) (Plan, error) {
+	c, err := s.Preview(ctx, jobID)
+	if err != nil {
+		return Plan{}, err
+	}
+	if c == nil {
+		c = []Candidate{}
+	}
+	return Plan{Candidates: c, Total: len(c), Limit: maxDeletesPerRun, Truncated: len(c) > maxDeletesPerRun}, nil
+}
+
+// Apply menghapus kandidat, terlama dulu (maks maxDeletesPerRun per panggilan). Panggilan pada job yang sama
+// diserialkan. Kegagalan satu objek dicatat dan tidak
 // menghentikan yang lain. Pembatalan ctx menghentikan proses dan mengembalikan hasil sebagian beserta ctx.Err().
 func (s *Service) Apply(ctx context.Context, jobID string) (Result, error) {
+	unlock, err := s.lockJob(ctx, jobID)
+	if err != nil {
+		return Result{}, err
+	}
+	defer unlock()
 	j, err := s.jobs.Get(ctx, jobID)
 	if err != nil {
 		return Result{}, err
@@ -127,7 +191,7 @@ func (s *Service) Apply(ctx context.Context, jobID string) (Result, error) {
 				failedAcc[c.AccountID] = true
 				msg := fmt.Sprintf("account %s unavailable, nothing deleted there: %v", c.AccountName, err)
 				res.Errors = append(res.Errors, msg)
-				s.exec.AddLog(ctx, c.ExecutionID, "warn", "retention", "retention skipped: "+msg)
+				s.log(ctx, &res, c.ExecutionID, "warn", "retention skipped: "+msg)
 				continue
 			}
 			provs[c.AccountID] = prov
@@ -135,13 +199,20 @@ func (s *Service) Apply(ctx context.Context, jobID string) (Result, error) {
 		if err := s.deleteOne(ctx, prov, c); err != nil {
 			msg := fmt.Sprintf("%s on %s: %v", c.ObjectKey, c.AccountName, err)
 			res.Errors = append(res.Errors, msg)
-			s.exec.AddLog(ctx, c.ExecutionID, "warn", "retention", "retention failed to delete "+msg)
+			s.log(ctx, &res, c.ExecutionID, "warn", "retention failed to delete "+msg)
 			continue
 		}
 		res.Deleted++
-		s.exec.AddLog(ctx, c.ExecutionID, "info", "retention", fmt.Sprintf("retention deleted %s from %s", c.ObjectKey, c.AccountName))
+		s.log(ctx, &res, c.ExecutionID, "info", fmt.Sprintf("retention deleted %s from %s", c.ObjectKey, c.AccountName))
 	}
 	return res, nil
+}
+
+// log menulis log eksekusi; kegagalan menulis log tidak menghentikan retention tetapi dilaporkan sebagai peringatan.
+func (s *Service) log(ctx context.Context, res *Result, executionID, level, msg string) {
+	if err := s.exec.AddLog(ctx, executionID, level, string(domain.StageNone), msg); err != nil {
+		res.Errors = append(res.Errors, fmt.Sprintf("warning: log write failed for execution %s: %v", executionID, err))
+	}
 }
 
 func (s *Service) provider(ctx context.Context, accountID string) (storage.Provider, error) {
@@ -166,7 +237,9 @@ func (s *Service) deleteOne(ctx context.Context, prov storage.Provider, c Candid
 	if err != nil {
 		return err
 	}
-	if err := prov.Delete(ctx, key); err != nil && !errors.Is(err, storage.ErrNotFound) {
+	dctx, cancel := context.WithTimeout(ctx, s.deleteTimeout)
+	defer cancel()
+	if err := prov.Delete(dctx, key); err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return err
 	}
 	return s.exec.MarkDestDeleted(ctx, c.DestID)

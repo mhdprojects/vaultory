@@ -108,7 +108,7 @@ func TestPreviewDoesNotDelete(t *testing.T) {
 		e.addBackup(t, k, i)
 	}
 	cands, err := e.svc.Preview(context.Background(), e.jobID)
-	if err != nil || len(cands) != 2 || cands[0].ObjectKey != "k2" || cands[1].ObjectKey != "k3" || cands[0].AccountName != "local" {
+	if err != nil || len(cands) != 2 || cands[0].ObjectKey != "k3" || cands[1].ObjectKey != "k2" || cands[0].AccountName != "local" {
 		t.Fatalf("%+v %v", cands, err)
 	}
 	if len(*e.deleted) != 0 {
@@ -131,6 +131,17 @@ func TestApplyDeletesAndMarksAndLogs(t *testing.T) {
 	left, _ := e.exec.SuccessfulObjects(context.Background(), e.jobID)
 	if len(left) != 2 {
 		t.Fatalf("remaining objects = %d", len(left))
+	}
+	logged := 0
+	rows, err := e.db.Query(`SELECT count(*) FROM backup_logs WHERE message LIKE 'retention deleted %'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	rows.Next()
+	rows.Scan(&logged)
+	if logged != 2 {
+		t.Fatalf("retention logs = %d, want 2", logged)
 	}
 	cands, _ := e.svc.Preview(context.Background(), e.jobID)
 	if len(cands) != 0 {
