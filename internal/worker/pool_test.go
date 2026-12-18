@@ -163,3 +163,47 @@ func TestShutdownCancelsRunningWithoutUserCause(t *testing.T) {
 		t.Fatalf("shutdown cause = %v", cause)
 	}
 }
+
+// Cancel yang datang tepat setelah Claim menandai running, tetapi sebelum pool mendaftarkan cancel func,
+// harus tetap membatalkan eksekusi itu (bukan ErrNotCancellable).
+func TestCancelDuringClaimWindowCancelsRunning(t *testing.T) {
+	store, _ := poolStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := newGateRunner()
+	p := NewPool(store, g, 1, quietLog())
+	p.SetPoll(20 * time.Millisecond)
+	claimed := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	p.afterClaim = func() {
+		once.Do(func() {
+			close(claimed)
+			<-release
+		})
+	}
+	e, _ := store.Enqueue(ctx, "j1", domain.TriggerManual, true)
+	p.Start(ctx)
+	<-claimed
+	if got, _ := store.Get(ctx, e.ID); got.Status != domain.StatusRunning {
+		t.Fatalf("status = %s, want running", got.Status)
+	}
+	res := make(chan error, 1)
+	go func() { res <- p.Cancel(ctx, e.ID) }()
+	time.Sleep(50 * time.Millisecond) // beri Cancel kesempatan masuk jendela; hasil benar tidak bergantung pada ini
+	close(release)
+	if err := <-res; err != nil {
+		t.Fatalf("cancel in claim window: %v", err)
+	}
+	waitFor(t, "runner observed cancel", func() bool { return g.done.Load() == 1 })
+	g.mu.Lock()
+	cause := g.causes[e.ID]
+	g.mu.Unlock()
+	if !errors.Is(cause, ErrCancelled) {
+		t.Fatalf("cause = %v, want ErrCancelled", cause)
+	}
+	cancel()
+	if !p.Wait(2 * time.Second) {
+		t.Fatal("pool did not stop")
+	}
+}

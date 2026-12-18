@@ -537,3 +537,45 @@ func TestStagedArtifactsCap(t *testing.T) {
 		t.Fatalf("staged list must be capped at %d: got %d err=%v", maxStagedListed, len(l), err)
 	}
 }
+
+func TestClearStagingIfIdleGuardsActiveExecutions(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+	e := runningExec(t, s, "j1")
+	if _, err := s.SaveArtifact(ctx, art(e.ID)); err != nil {
+		t.Fatal(err)
+	}
+	// running → tidak boleh dibersihkan
+	if ok, err := s.ClearStagingIfIdle(ctx, e.ID); err != nil || ok {
+		t.Fatalf("running: ok=%v err=%v", ok, err)
+	}
+	if got, _ := s.ArtifactFor(ctx, e.ID); !got.Staged {
+		t.Fatal("staging of a running execution must be kept")
+	}
+	if err := s.Finish(ctx, e.ID, domain.StatusFailed, "x", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Requeue(ctx, e.ID); err != nil {
+		t.Fatal(err)
+	}
+	// queued (hasil requeue) → tidak boleh dibersihkan
+	if ok, err := s.ClearStagingIfIdle(ctx, e.ID); err != nil || ok {
+		t.Fatalf("queued: ok=%v err=%v", ok, err)
+	}
+	if ok, _ := s.CancelQueued(ctx, e.ID); !ok {
+		t.Fatal("cancel queued")
+	}
+	if ok, err := s.ClearStagingIfIdle(ctx, e.ID); err != nil || !ok {
+		t.Fatalf("finished: ok=%v err=%v", ok, err)
+	}
+	if got, _ := s.ArtifactFor(ctx, e.ID); got.Staged {
+		t.Fatal("staging must be cleared")
+	}
+	// sudah bersih / tidak ada → false
+	if ok, err := s.ClearStagingIfIdle(ctx, e.ID); err != nil || ok {
+		t.Fatalf("second clear: ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.ClearStagingIfIdle(ctx, "nope"); err != nil || ok {
+		t.Fatalf("unknown: ok=%v err=%v", ok, err)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,7 +37,7 @@ func TestPurgeStagingRemovesOnlyOldFinishedArtifacts(t *testing.T) {
 	_, newDir := mk(1*24*time.Hour, true)
 	_, runDir := mk(10*24*time.Hour, false) // masih running: jangan disentuh
 
-	n, err := PurgeStaging(ctx, store, staging, 7*24*time.Hour, now)
+	n, err := PurgeStaging(ctx, store, staging, 7*24*time.Hour, now, quietLog())
 	if err != nil || n != 1 {
 		t.Fatalf("purged = %d err=%v", n, err)
 	}
@@ -68,11 +69,69 @@ func TestPurgeStagingNeverDeletesOutsideStagingDir(t *testing.T) {
 	}
 	store.Finish(ctx, e.ID, domain.StatusFailed, "x", 0, 0)
 
-	if _, err := PurgeStaging(ctx, store, staging, time.Hour, now); err != nil {
-		t.Fatal(err)
+	n, err := PurgeStaging(ctx, store, staging, time.Hour, now, quietLog())
+	if err != nil || n != 0 {
+		t.Fatalf("purged = %d err=%v", n, err)
 	}
 	if _, err := os.Stat(filepath.Join(outside, "precious.txt")); err != nil {
 		t.Fatal("files outside the staging dir must never be deleted")
+	}
+	// Referensi tidak boleh dibersihkan diam-diam: file di luar staging bukan milik pembersihan ini.
+	if a, _ := store.ArtifactFor(ctx, e.ID); !a.Staged {
+		t.Fatal("staging flag must be kept when the path check fails")
+	}
+	logs, _ := store.Logs(ctx, e.ID, 0, 100)
+	for _, l := range logs {
+		if strings.Contains(l.Message, "removed") {
+			t.Fatalf("must not claim removal: %q", l.Message)
+		}
+	}
+}
+
+// requeueAfterList mensimulasikan retry manual yang terjadi di antara listing dan penghapusan.
+type requeueAfterList struct {
+	*executions.Store
+	t *testing.T
+}
+
+func (r requeueAfterList) StagedArtifacts(ctx context.Context) ([]executions.Artifact, error) {
+	arts, err := r.Store.StagedArtifacts(ctx)
+	for _, a := range arts {
+		if err := r.Store.Requeue(ctx, a.ExecutionID); err != nil {
+			r.t.Fatalf("requeue: %v", err)
+		}
+	}
+	return arts, err
+}
+
+func TestPurgeStagingKeepsArtifactRequeuedAfterListing(t *testing.T) {
+	store, _ := poolStore(t)
+	ctx := context.Background()
+	staging := t.TempDir()
+	now := time.Now()
+	store.SetClock(func() time.Time { return now.Add(-30 * 24 * time.Hour) })
+	e, _ := store.Enqueue(ctx, "j1", domain.TriggerManual, true)
+	store.Claim(ctx)
+	dir := filepath.Join(staging, e.ID)
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "x.zip"), []byte("z"), 0o644)
+	if _, err := store.SaveArtifact(ctx, executions.Artifact{ExecutionID: e.ID, FileName: "x.zip", SizeBytes: 1, SHA256: testSHA, StagingPath: filepath.Join(dir, "x.zip")}); err != nil {
+		t.Fatal(err)
+	}
+	store.Finish(ctx, e.ID, domain.StatusFailed, "x", 0, 0)
+
+	n, err := PurgeStaging(ctx, requeueAfterList{store, t}, staging, time.Hour, now, quietLog())
+	if err != nil || n != 0 {
+		t.Fatalf("purged = %d err=%v", n, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "x.zip")); err != nil {
+		t.Fatal("staged artifact of a requeued execution must not be deleted")
+	}
+	if a, _ := store.ArtifactFor(ctx, e.ID); !a.Staged {
+		t.Fatal("staging flag of a requeued execution must be kept")
+	}
+	if got, _ := store.Get(ctx, e.ID); got.Status != domain.StatusQueued {
+		t.Fatalf("status = %s", got.Status)
 	}
 }
 

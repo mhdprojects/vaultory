@@ -34,10 +34,15 @@ func Recover(ctx context.Context, store *executions.Store, now time.Time, log *s
 		case err == nil:
 			requeued++
 			store.AddLog(ctx, id, "info", "", "recovered after restart: resuming upload from staged artifact")
-		case errors.Is(err, executions.ErrNoArtifact), errors.Is(err, executions.ErrInvalidTransition):
+		case errors.Is(err, executions.ErrNoArtifact):
 			store.AddLog(ctx, id, "warn", "", "interrupted by restart; no staged artifact to resume, run the job again")
+		case errors.Is(err, executions.ErrInvalidTransition):
+			// status berubah sejak didaftar (mis. sudah di-requeue atau dibatalkan): tidak ada yang perlu dipulihkan
+			log.Warn("recover execution skipped: status is no longer resumable", "execution", id)
 		case errors.Is(err, executions.ErrOverlap):
-			// job melarang overlap dan sudah ada eksekusi queued/running: biarkan run tetap interrupted
+			// Disengaja: requeue diblokir selama ada eksekusi lain (queued/running) dari job yang sama yang
+			// melarang overlap. Run ini tetap interrupted, artifact-nya tetap di staging, dan user dapat
+			// me-retry upload secara manual setelah eksekusi lain itu selesai.
 			log.Warn("recover execution skipped: job already has an active execution", "execution", id)
 			store.AddLog(ctx, id, "warn", "", "interrupted by restart; job already has a queued or running execution, run the job again")
 		default:

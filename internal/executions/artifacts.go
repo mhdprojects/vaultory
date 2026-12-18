@@ -103,6 +103,22 @@ func (s *Store) ClearStaging(ctx context.Context, executionID string) error {
 	return nil
 }
 
+// ClearStagingIfIdle menghapus referensi staging hanya bila eksekusinya tidak sedang queued/running, secara atomik.
+// true bila referensi benar-benar dibersihkan (pemanggil boleh menghapus file); false bila eksekusi aktif,
+// sudah bersih, atau tidak ada. Setelah ini Requeue gagal dengan ErrNoArtifact, sehingga file aman dihapus.
+func (s *Store) ClearStagingIfIdle(ctx context.Context, executionID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE backup_artifacts SET staging_path = NULL
+		 WHERE execution_id = ? AND staging_path IS NOT NULL
+		   AND EXISTS (SELECT 1 FROM backup_executions e WHERE e.id = backup_artifacts.execution_id
+		               AND e.status NOT IN ('queued','running'))`, executionID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // StagedArtifacts mengembalikan artifact (paling lama dulu, maks 1000 per panggilan) yang masih ada di staging
 // dan eksekusinya tidak sedang queued/running (untuk pembersihan berkala).
 func (s *Store) StagedArtifacts(ctx context.Context) ([]Artifact, error) {

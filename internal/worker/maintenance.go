@@ -11,25 +11,52 @@ import (
 	"vaultory/internal/executions"
 )
 
+// StagingStore adalah bagian executions.Store yang dipakai PurgeStaging.
+type StagingStore interface {
+	StagedArtifacts(ctx context.Context) ([]executions.Artifact, error)
+	ClearStagingIfIdle(ctx context.Context, executionID string) (bool, error)
+	AddLog(ctx context.Context, executionID, level, stage, message string) error
+}
+
 // PurgeStaging menghapus artifact staging milik eksekusi yang sudah berakhir dan lebih tua dari maxAge.
-// Folder hanya dihapus bila benar-benar berada di bawah stagingDir.
-func PurgeStaging(ctx context.Context, store *executions.Store, stagingDir string, maxAge time.Duration, now time.Time) (int, error) {
+// Mengembalikan jumlah folder yang benar-benar dihapus.
+//
+// Urutan per artifact: (1) folder harus benar-benar berada di bawah stagingDir — bila tidak, dilewati dengan
+// peringatan dan referensinya dibiarkan; (2) referensi staging dibersihkan secara atomik hanya bila eksekusinya
+// tidak queued/running (retry manual bisa terjadi setelah listing); (3) baru kemudian folder dihapus.
+func PurgeStaging(ctx context.Context, store StagingStore, stagingDir string, maxAge time.Duration, now time.Time, log *slog.Logger) (int, error) {
+	if log == nil {
+		log = slog.Default()
+	}
 	arts, err := store.StagedArtifacts(ctx)
 	if err != nil {
 		return 0, err
 	}
-	root := filepath.Clean(stagingDir) + string(filepath.Separator)
+	cleanRoot := filepath.Clean(stagingDir)
+	root := cleanRoot + string(filepath.Separator)
 	purged := 0
 	for _, a := range arts {
 		if now.Sub(a.CreatedAt) < maxAge {
 			continue
 		}
 		dir := filepath.Clean(filepath.Dir(a.StagingPath))
-		if strings.HasPrefix(dir+string(filepath.Separator), root) && dir != filepath.Clean(stagingDir) {
-			os.RemoveAll(dir)
+		if !strings.HasPrefix(dir+string(filepath.Separator), root) || dir == cleanRoot {
+			log.Warn("staged artifact outside staging dir; not purged",
+				"execution", a.ExecutionID, "path", a.StagingPath, "staging_dir", stagingDir)
+			continue
 		}
-		if err := store.ClearStaging(ctx, a.ExecutionID); err != nil {
+		cleared, err := store.ClearStagingIfIdle(ctx, a.ExecutionID)
+		if err != nil {
 			return purged, err
+		}
+		if !cleared {
+			// eksekusi di-requeue/diklaim setelah listing, atau sudah dibersihkan: file masih dipakai
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			log.Warn("remove staged artifact", "execution", a.ExecutionID, "dir", dir, "error", err)
+			store.AddLog(ctx, a.ExecutionID, "warn", "", "staged artifact expired but its files could not be removed: "+err.Error())
+			continue
 		}
 		store.AddLog(ctx, a.ExecutionID, "info", "", "staged artifact removed after retention period")
 		purged++
@@ -62,7 +89,7 @@ func (m *Maintenance) RunOnce(ctx context.Context) {
 	if now == nil {
 		now = time.Now
 	}
-	if n, err := PurgeStaging(ctx, m.Exec, m.StagingDir, maxAge, now()); err != nil {
+	if n, err := PurgeStaging(ctx, m.Exec, m.StagingDir, maxAge, now(), m.Log); err != nil {
 		m.Log.Error("purge staging", "error", err)
 	} else if n > 0 {
 		m.Log.Info("staging purged", "artifacts", n)
