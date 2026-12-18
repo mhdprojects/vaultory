@@ -3647,30 +3647,101 @@ git commit -m "feat(accounts): service with validation, connection testing and g
 - Create: `internal/api/handlers_accounts.go`
 - Test: `internal/api/accounts_test.go`
 
-- [ ] **Step 1: Tambah `public_url` pada config (test dulu)**
+Pemetaan error Service -> HTTP (satu tempat: `accountHandlers.fail`):
+
+| Error Service | HTTP | code |
+|---|---|---|
+| `ErrInvalid` (termasuk `ErrProviderChange`) | 422 | `validation` |
+| `ErrNotFound` | 404 | `not_found` |
+| `ErrNameTaken` | 409 | `name_taken` |
+| `*InUseError` | 409 | `in_use` (+ `details.jobs`) |
+| `ErrSecretsUnreadable` | 409 | `secrets_unreadable` |
+| `ErrBadState` | 400 | `bad_state` |
+| `ErrScanFailed` | 502 | `scan_failed` |
+| lainnya | 500 | `internal` |
+
+Pesan ke klien selalu lewat `accounts.UserMessage(err)` (tanpa prefix `accounts: invalid input: `, tanpa detail error tak terduga). Validasi memakai **422** secara konsisten (handler dan test); body JSON yang rusak tetap 400 `bad_request` dari `decodeJSON`.
+
+- [ ] **Step 1: Tambah `public_url` + `OAuthRedirectURL()` pada config (test dulu)**
+
+Redirect URI OAuth dihitung SEKALI saat startup dari konfigurasi, tidak pernah dari header `Host`/`X-Forwarded-*` request. Bila `server.public_url` kosong, defaultnya `http://<host>:<port>/api/v1/oauth/gdrive/callback` dari `server.listen` (host wildcard `0.0.0.0`/`::`/kosong menjadi `localhost`); default ini hanya cocok untuk pemakaian lokal. Di belakang reverse proxy/HTTPS, `public_url` WAJIB diisi dan URL yang sama harus didaftarkan di Google Cloud Console.
 
 Tambahkan ke `internal/config/config_test.go`:
 ```go
 func TestPublicURLFromYAML(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "c.yaml")
-	os.WriteFile(p, []byte("server:\n  public_url: https://backup.example.com\n"), 0o600)
+	os.WriteFile(p, []byte("server:\n  public_url: https://backup.example.com/\n"), 0o600)
 	cfg, err := Load(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Server.PublicURL != "https://backup.example.com" {
+	if cfg.Server.PublicURL != "https://backup.example.com/" {
 		t.Fatalf("public_url = %q", cfg.Server.PublicURL)
+	}
+	if got := cfg.OAuthRedirectURL(); got != "https://backup.example.com/api/v1/oauth/gdrive/callback" {
+		t.Fatalf("redirect = %q", got)
+	}
+}
+
+func TestOAuthRedirectURLDefaultsFromListen(t *testing.T) {
+	for listen, want := range map[string]string{
+		"127.0.0.1:8080": "http://127.0.0.1:8080/api/v1/oauth/gdrive/callback",
+		"0.0.0.0:9000":   "http://localhost:9000/api/v1/oauth/gdrive/callback",
+		":9000":          "http://localhost:9000/api/v1/oauth/gdrive/callback",
+		"[::1]:8080":     "http://[::1]:8080/api/v1/oauth/gdrive/callback",
+	} {
+		c := Default()
+		c.Server.Listen = listen
+		if got := c.OAuthRedirectURL(); got != want {
+			t.Errorf("%s: got %q want %q", listen, got, want)
+		}
+	}
+}
+
+func TestPublicURLValidation(t *testing.T) {
+	for _, bad := range []string{"backup.example.com", "ftp://x", "https://", "https://x/?q=1"} {
+		c := Default()
+		c.Server.PublicURL = bad
+		if err := c.validate(); err == nil {
+			t.Errorf("public_url %q must be rejected", bad)
+		}
 	}
 }
 ```
-Jalankan: `go test ./internal/config/ -run PublicURL -v` → FAIL (field belum ada). Ubah `ServerConfig` di `internal/config/config.go`:
+Jalankan: `go test ./internal/config/ -run 'PublicURL|OAuthRedirect' -v` -> FAIL (field/method belum ada). Ubah `internal/config/config.go`: tambah import `"net/url"` dan `"strings"`, lalu
 ```go
 type ServerConfig struct {
 	Listen    string `yaml:"listen"`
-	PublicURL string `yaml:"public_url"` // opsional; dipakai untuk redirect URI OAuth bila di belakang reverse proxy
+	PublicURL string `yaml:"public_url"` // opsional; basis redirect URI OAuth (wajib di belakang reverse proxy)
+}
+
+const oauthCallbackPath = "/api/v1/oauth/gdrive/callback"
+
+// OAuthRedirectURL: redirect URI Google Drive yang tetap. Dihitung dari konfigurasi saja.
+func (c *Config) OAuthRedirectURL() string {
+	if base := strings.TrimRight(strings.TrimSpace(c.Server.PublicURL), "/"); base != "" {
+		return base + oauthCallbackPath
+	}
+	host, port, err := net.SplitHostPort(c.Server.Listen)
+	if err != nil {
+		return "" // tidak terjadi setelah validate(); Service menolak authorize bila kosong
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "localhost"
+	}
+	return "http://" + net.JoinHostPort(host, port) + oauthCallbackPath
 }
 ```
-Jalankan ulang → PASS.
+dan tambahkan di `validate()` (setelah cek `Listen`):
+```go
+	if c.Server.PublicURL != "" {
+		u, err := url.Parse(c.Server.PublicURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("server.public_url %q must be an http(s) URL without query or fragment", c.Server.PublicURL)
+		}
+	}
+```
+Jalankan ulang -> PASS.
 
 - [ ] **Step 2: Tambah `details` pada envelope error**
 
@@ -3702,10 +3773,12 @@ package api
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -3716,17 +3789,24 @@ import (
 	"vaultory/internal/secret"
 )
 
-func accountsEnv(t *testing.T) (*testEnv, *http.Cookie) {
+const testRedirect = "http://127.0.0.1:8080/api/v1/oauth/gdrive/callback"
+
+func accountsEnvDB(t *testing.T) (*testEnv, *http.Cookie, *sql.DB) {
 	t.Helper()
 	db := dbtest.New(t)
 	box, _ := secret.NewBox(bytes.Repeat([]byte{2}, 32))
 	svc := auth.NewService(auth.NewStore(db), auth.NewLimiter(5, time.Minute), time.Hour)
-	acc := accounts.NewService(accounts.NewStore(db, box), accounts.NewFactory())
+	acc := accounts.NewService(accounts.NewStore(db, box), accounts.NewFactory(), testRedirect)
 	srv := httptest.NewServer(NewRouter(Deps{Auth: svc, Accounts: acc, Version: "test"}))
 	t.Cleanup(srv.Close)
 	e := &testEnv{srv: srv}
 	r := e.do(t, "POST", "/api/v1/auth/setup", `{"username":"admin","password":"a-long-password"}`, true)
-	return e, sessionCookie(r)
+	return e, sessionCookie(r), db
+}
+
+func accountsEnv(t *testing.T) (*testEnv, *http.Cookie) {
+	e, c, _ := accountsEnvDB(t)
+	return e, c
 }
 
 func localBody(t *testing.T, name string) string {
@@ -3745,15 +3825,15 @@ func TestAccountsCRUDAndTest(t *testing.T) {
 	e, c := accountsEnv(t)
 
 	r := e.do(t, "POST", "/api/v1/storage-accounts", localBody(t, "local-1"), true, c)
-	if r.Code != 200 && r.Code != 201 {
+	if r.Code != 201 {
 		t.Fatalf("create: %d %v", r.Code, r.Body)
 	}
 	id := r.Body["data"].(map[string]any)["id"].(string)
 
-	if r := e.do(t, "POST", "/api/v1/storage-accounts", localBody(t, "local-1"), true, c); r.Code != 409 {
-		t.Fatalf("duplicate name: %d", r.Code)
+	if r := e.do(t, "POST", "/api/v1/storage-accounts", localBody(t, "local-1"), true, c); r.Code != 409 || errCode(r) != "name_taken" {
+		t.Fatalf("duplicate name: %d %v", r.Code, r.Body)
 	}
-	if r := e.do(t, "POST", "/api/v1/storage-accounts", localBody(t, "local-2"), true, c); r.Code != 200 && r.Code != 201 {
+	if r := e.do(t, "POST", "/api/v1/storage-accounts", localBody(t, "local-2"), true, c); r.Code != 201 {
 		t.Fatalf("second account: %d", r.Code)
 	}
 	r = e.do(t, "GET", "/api/v1/storage-accounts", "", false, c)
@@ -3780,13 +3860,24 @@ func TestAccountsCRUDAndTest(t *testing.T) {
 	if r := e.do(t, "GET", "/api/v1/storage-accounts/"+id, "", false, c); r.Code != 404 {
 		t.Fatalf("get deleted: %d", r.Code)
 	}
+	if r := e.do(t, "POST", "/api/v1/storage-accounts/"+id+"/test", "", true, c); r.Code != 404 {
+		t.Fatalf("test deleted: %d", r.Code)
+	}
 }
 
-func TestAccountsValidationReturns422(t *testing.T) {
+func TestAccountsValidationReturns422WithCleanMessage(t *testing.T) {
 	e, c := accountsEnv(t)
 	r := e.do(t, "POST", "/api/v1/storage-accounts", `{"name":"x","provider":"local","config":{"base_path":"relative"},"secrets":{}}`, true, c)
-	if r.Code != 422 {
+	if r.Code != 422 || errCode(r) != "validation" {
 		t.Fatalf("code %d %v", r.Code, r.Body)
+	}
+	msg := r.Body["error"].(map[string]any)["message"].(string)
+	if strings.Contains(msg, "accounts:") {
+		t.Fatalf("internal prefix leaked: %q", msg)
+	}
+	r = e.do(t, "POST", "/api/v1/storage-accounts", `{"name":"  ","provider":"local","config":{},"secrets":{}}`, true, c)
+	if r.Code != 422 {
+		t.Fatalf("blank name: %d", r.Code)
 	}
 }
 
@@ -3794,7 +3885,7 @@ func TestSecretsNeverReturned(t *testing.T) {
 	e, c := accountsEnv(t)
 	body := `{"name":"g1","provider":"gdrive","config":{"client_id":"cid"},"secrets":{"client_secret":"TOP-SECRET-VALUE"}}`
 	r := e.do(t, "POST", "/api/v1/storage-accounts", body, true, c)
-	if r.Code != 200 && r.Code != 201 {
+	if r.Code != 201 {
 		t.Fatalf("create: %d %v", r.Code, r.Body)
 	}
 	raw, _ := json.Marshal(r.Body)
@@ -3808,22 +3899,127 @@ func TestSecretsNeverReturned(t *testing.T) {
 	}
 }
 
-func TestGDriveCallbackBadStateRedirectsWithError(t *testing.T) {
-	e, _ := accountsEnv(t)
+func TestAccountsTestInputOptionalAccountID(t *testing.T) {
+	e, c := accountsEnv(t)
+	// tanpa account_id: uji konfigurasi mentah (tidak disimpan)
+	r := e.do(t, "POST", "/api/v1/storage-accounts/test", localBody(t, "unsaved"), true, c)
+	if r.Code != 200 || r.Body["data"].(map[string]any)["ok"] != true {
+		t.Fatalf("test-input: %d %v", r.Code, r.Body)
+	}
+	if r := e.do(t, "GET", "/api/v1/storage-accounts", "", false, c); len(r.Body["data"].([]any)) != 0 {
+		t.Fatal("test-input must not persist")
+	}
+	// account_id tak dikenal: hasil OK=false (bukan error HTTP)
+	body := strings.Replace(localBody(t, "x"), "{", `{"account_id":"nope",`, 1)
+	r = e.do(t, "POST", "/api/v1/storage-accounts/test", body, true, c)
+	if r.Code != 200 || r.Body["data"].(map[string]any)["ok"] != false {
+		t.Fatalf("unknown account_id: %d %v", r.Code, r.Body)
+	}
+}
+
+func TestSecretsUnreadableMapsTo409AndIsRepairable(t *testing.T) {
+	e, c, db := accountsEnvDB(t)
+	body := `{"name":"g1","provider":"gdrive","config":{"client_id":"cid"},"secrets":{"client_secret":"OLD-SECRET"}}`
+	r := e.do(t, "POST", "/api/v1/storage-accounts", body, true, c)
+	id := r.Body["data"].(map[string]any)["id"].(string)
+	if _, err := db.Exec(`UPDATE storage_accounts SET secrets_enc='garbage' WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	r = e.do(t, "GET", "/api/v1/storage-accounts/"+id, "", false, c)
+	if r.Code != 409 || errCode(r) != "secrets_unreadable" {
+		t.Fatalf("get: %d %v", r.Code, r.Body)
+	}
+	r = e.do(t, "GET", "/api/v1/storage-accounts", "", false, c) // daftar tetap tampil dengan flag
+	if list := r.Body["data"].([]any); len(list) != 1 || list[0].(map[string]any)["secrets_unreadable"] != true {
+		t.Fatalf("list: %v", r.Body)
+	}
+	r = e.do(t, "POST", "/api/v1/storage-accounts/"+id+"/gdrive/authorize", "", true, c)
+	if r.Code != 409 || errCode(r) != "secrets_unreadable" {
+		t.Fatalf("authorize: %d %v", r.Code, r.Body)
+	}
+	r = e.do(t, "POST", "/api/v1/storage-accounts/"+id+"/test", "", true, c)
+	if r.Code != 200 || r.Body["data"].(map[string]any)["ok"] != false {
+		t.Fatalf("test: %d %v", r.Code, r.Body)
+	}
+	fix := `{"name":"g1","provider":"gdrive","config":{"client_id":"cid"},"secrets":{"client_secret":"NEW-SECRET"}}`
+	if r := e.do(t, "PUT", "/api/v1/storage-accounts/"+id, fix, true, c); r.Code != 200 {
+		t.Fatalf("repair: %d %v", r.Code, r.Body)
+	}
+	if r := e.do(t, "GET", "/api/v1/storage-accounts/"+id, "", false, c); r.Code != 200 {
+		t.Fatalf("get after repair: %d %v", r.Code, r.Body)
+	}
+}
+
+func TestSFTPHostKeyErrorMapping(t *testing.T) {
+	e, c := accountsEnv(t)
+	r := e.do(t, "POST", "/api/v1/storage-accounts/sftp-hostkey", `{"host":"","port":22}`, true, c)
+	if r.Code != 422 || errCode(r) != "validation" {
+		t.Fatalf("invalid: %d %v", r.Code, r.Body)
+	}
+	// 127.0.0.1 diblokir SafeDialer -> kegagalan scan, bukan validasi
+	r = e.do(t, "POST", "/api/v1/storage-accounts/sftp-hostkey", `{"host":"127.0.0.1","port":22}`, true, c)
+	if r.Code != 502 || errCode(r) != "scan_failed" {
+		t.Fatalf("blocked: %d %v", r.Code, r.Body)
+	}
+}
+
+func TestGDriveAuthorizeUsesConfiguredRedirect(t *testing.T) {
+	e, c := accountsEnv(t)
+	body := `{"name":"g1","provider":"gdrive","config":{"client_id":"cid"},"secrets":{"client_secret":"cs-value"}}`
+	r := e.do(t, "POST", "/api/v1/storage-accounts", body, true, c)
+	id := r.Body["data"].(map[string]any)["id"].(string)
+	r = e.do(t, "POST", "/api/v1/storage-accounts/"+id+"/gdrive/authorize", "", true, c)
+	if r.Code != 200 {
+		t.Fatalf("authorize: %d %v", r.Code, r.Body)
+	}
+	u := r.Body["data"].(map[string]any)["url"].(string)
+	if !strings.Contains(u, url.QueryEscape(testRedirect)) || !strings.Contains(u, "code_challenge_method=S256") {
+		t.Fatalf("url = %q", u)
+	}
+}
+
+func callbackLocation(t *testing.T, e *testEnv, query string) *url.URL {
+	t.Helper()
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, err := client.Get(e.srv.URL + "/api/v1/oauth/gdrive/callback?state=bogus&code=x")
+	res, err := client.Get(e.srv.URL + "/api/v1/oauth/gdrive/callback?" + query)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.StatusCode != http.StatusFound || !strings.Contains(res.Header.Get("Location"), "gdrive=error") {
-		t.Fatalf("status %d location %q", res.StatusCode, res.Header.Get("Location"))
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusFound {
+		t.Fatalf("status %d", res.StatusCode)
+	}
+	loc, err := url.Parse(res.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loc
+}
+
+func TestGDriveCallbackBadStateRedirectsWithFixedMessage(t *testing.T) {
+	e, _ := accountsEnv(t)
+	loc := callbackLocation(t, e, "state=bogus&code=x")
+	q := loc.Query()
+	if q.Get("gdrive") != "error" || q.Get("message") != "invalid or expired authorization state" {
+		t.Fatalf("location %q", loc)
+	}
+}
+
+func TestGDriveCallbackNeverReflectsProviderError(t *testing.T) {
+	e, _ := accountsEnv(t)
+	loc := callbackLocation(t, e, "error="+url.QueryEscape("<script>alert(1)</script>"))
+	q := loc.Query()
+	if q.Get("gdrive") != "error" || strings.Contains(q.Get("message"), "script") || q.Get("message") == "" {
+		t.Fatalf("location %q", loc)
 	}
 }
 ```
+Catatan: jalur sukses callback (penukaran token) diuji di `internal/accounts` lewat `Service.exchange` yang bisa disuntik; paket `api` hanya memverifikasi pemetaan error ke pesan tetap.
 
 - [ ] **Step 4: Jalankan, pastikan gagal**
 
-Run: `go test ./internal/api/ -run 'Accounts|Secrets|GDrive' -v`
+Run: `go test ./internal/api/ -run 'Accounts|Secrets|GDrive|SFTP' -v`
 Expected: FAIL (`unknown field Accounts in struct literal`)
 
 - [ ] **Step 5: Implementasi handler**
@@ -3835,34 +4031,40 @@ package api
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
-	"strings"
 
 	"github.com/go-chi/chi/v5"
 
 	"vaultory/internal/accounts"
-	sftpstore "vaultory/internal/storage/sftp"
 )
 
 type accountHandlers struct {
-	svc       *accounts.Service
-	publicURL string
+	svc *accounts.Service
 }
 
+// fail memetakan error Service ke HTTP (lihat tabel di awal Task 9). Pesan selalu dari accounts.UserMessage.
 func (h accountHandlers) fail(w http.ResponseWriter, r *http.Request, err error) {
-	var val *accounts.ValidationError
 	var inUse *accounts.InUseError
+	msg := accounts.UserMessage(err)
 	switch {
-	case errors.As(err, &val):
-		writeError(w, r, http.StatusUnprocessableEntity, "validation", val.Msg)
-	case errors.Is(err, accounts.ErrNotFound):
-		writeError(w, r, http.StatusNotFound, "not_found", "storage account not found")
-	case errors.Is(err, accounts.ErrNameTaken):
-		writeError(w, r, http.StatusConflict, "name_taken", "a storage account with this name already exists")
+	case errors.Is(err, accounts.ErrSecretsUnreadable):
+		writeError(w, r, http.StatusConflict, "secrets_unreadable", msg)
 	case errors.As(err, &inUse):
-		writeErrorDetails(w, r, http.StatusConflict, "in_use", err.Error(), map[string]any{"jobs": inUse.Jobs})
+		writeErrorDetails(w, r, http.StatusConflict, "in_use", msg, map[string]any{"jobs": inUse.Jobs})
+	case errors.Is(err, accounts.ErrNameTaken):
+		writeError(w, r, http.StatusConflict, "name_taken", msg)
+	case errors.Is(err, accounts.ErrNotFound):
+		writeError(w, r, http.StatusNotFound, "not_found", msg)
+	case errors.Is(err, accounts.ErrInvalid):
+		writeError(w, r, http.StatusUnprocessableEntity, "validation", msg)
+	case errors.Is(err, accounts.ErrBadState):
+		writeError(w, r, http.StatusBadRequest, "bad_state", msg)
+	case errors.Is(err, accounts.ErrScanFailed):
+		writeError(w, r, http.StatusBadGateway, "scan_failed", msg)
 	default:
+		slog.ErrorContext(r.Context(), "accounts: unexpected error", "err", err)
 		writeError(w, r, http.StatusInternalServerError, "internal", "internal error")
 	}
 }
@@ -3923,21 +4125,33 @@ func (h accountHandlers) delete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 }
 
+// test menguji akun tersimpan. Service.Test bisa mengembalikan hasil sekaligus error (gagal mencatat
+// hasil): hasil tetap dikirim ke klien, error-nya dicatat di log.
 func (h accountHandlers) test(w http.ResponseWriter, r *http.Request) {
 	res, err := h.svc.Test(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
-		h.fail(w, r, err)
-		return
+		if res == (accounts.TestResult{}) { // tidak ada hasil: akun tidak ada, dsb.
+			h.fail(w, r, err)
+			return
+		}
+		slog.ErrorContext(r.Context(), "accounts: record test result failed", "err", err)
 	}
 	writeJSON(w, r, http.StatusOK, res)
 }
 
+// testInputReq: konfigurasi belum tersimpan; account_id opsional (bila diisi, rahasia kosong
+// memakai rahasia tersimpan akun itu, mis. saat mengedit akun).
+type testInputReq struct {
+	AccountID string `json:"account_id"`
+	accounts.Input
+}
+
 func (h accountHandlers) testInput(w http.ResponseWriter, r *http.Request) {
-	var in accounts.Input
+	var in testInputReq
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	writeJSON(w, r, http.StatusOK, h.svc.TestInput(r.Context(), in))
+	writeJSON(w, r, http.StatusOK, h.svc.TestInput(r.Context(), in.AccountID, in.Input))
 }
 
 type hostKeyReq struct {
@@ -3950,39 +4164,41 @@ func (h accountHandlers) sftpHostKey(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	if in.Host == "" || in.Port < 1 || in.Port > 65535 {
-		writeError(w, r, http.StatusUnprocessableEntity, "validation", "host and port are required")
-		return
-	}
-	fp, err := sftpstore.ScanHostKey(r.Context(), in.Host, in.Port)
+	fp, err := h.svc.ScanSFTPHostKey(r.Context(), in.Host, in.Port) // ErrInvalid->422, ErrScanFailed->502
 	if err != nil {
-		writeError(w, r, http.StatusBadGateway, "scan_failed", err.Error())
+		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{"fingerprint": fp})
 }
 
-// redirectURL: SELALU dari konfigurasi server yang tetap (public_url atau alamat listen), tidak pernah
-// dari header Host/X-Forwarded-* request (mencegah pembajakan redirect/open redirect).
-func (h accountHandlers) redirectURL(r *http.Request) string {
-	base := strings.TrimRight(h.publicURL, "/")
-	if base == "" {
-		scheme := "http"
-		if isSecure(r) {
-			scheme = "https"
-		}
-		base = scheme + "://" + r.Host
-	}
-	return base + "/api/v1/oauth/gdrive/callback"
-}
-
+// gdriveAuthorize: redirect URI tetap dari konfigurasi (Service dibuat dengan config.OAuthRedirectURL()).
 func (h accountHandlers) gdriveAuthorize(w http.ResponseWriter, r *http.Request) {
-	u, err := h.svc.GDriveAuthURL(r.Context(), chi.URLParam(r, "id"), h.redirectURL(r))
+	u, err := h.svc.GDriveAuthURL(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		h.fail(w, r, err)
 		return
 	}
 	writeJSON(w, r, http.StatusOK, map[string]any{"url": u})
+}
+
+// callbackMessage memetakan error ke pesan TETAP per kelas error; err.Error() dan parameter `error`
+// dari Google tidak pernah diteruskan ke URL redirect.
+func callbackMessage(err error) string {
+	switch {
+	case errors.Is(err, accounts.ErrBadState):
+		return "invalid or expired authorization state"
+	case errors.Is(err, accounts.ErrNotFound):
+		return "storage account no longer exists"
+	case errors.Is(err, accounts.ErrSecretsUnreadable):
+		return "stored credentials cannot be decrypted; re-enter them"
+	case errors.Is(err, accounts.ErrInvalid):
+		return "invalid authorization request"
+	case errors.Is(err, accounts.ErrExchangeFailed):
+		return "google token exchange failed"
+	default:
+		return "authorization failed"
+	}
 }
 
 // gdriveCallback dipanggil oleh redirect Google (navigasi lintas-situs, cookie sesi SameSite=Strict tidak ikut),
@@ -3999,16 +4215,15 @@ func (h accountHandlers) gdriveCallback(w http.ResponseWriter, r *http.Request) 
 		}
 		http.Redirect(w, r, "/?"+v.Encode()+"#/storage-accounts", http.StatusFound)
 	}
-	if e := q.Get("error"); e != "" {
-		back(false, e)
+	if q.Get("error") != "" { // user menolak / Google menolak; teks dari query tidak dipantulkan
+		back(false, "authorization was denied or failed")
 		return
 	}
-	if _, err := h.svc.GDriveCallback(context.WithoutCancel(r.Context()), q.Get("state"), q.Get("code"), h.redirectURL(r)); err != nil {
-		if errors.Is(err, accounts.ErrBadState) {
-			back(false, "invalid or expired authorization state")
-		} else {
-			back(false, err.Error())
+	if _, err := h.svc.GDriveCallback(context.WithoutCancel(r.Context()), q.Get("state"), q.Get("code")); err != nil {
+		if callbackMessage(err) == "authorization failed" {
+			slog.ErrorContext(r.Context(), "gdrive callback failed", "err", err)
 		}
+		back(false, callbackMessage(err))
 		return
 	}
 	back(true, "")
@@ -4017,18 +4232,15 @@ func (h accountHandlers) gdriveCallback(w http.ResponseWriter, r *http.Request) 
 
 - [ ] **Step 6: Daftarkan rute dan dependensi**
 
-Edit `internal/api/router.go`: tambah field `Accounts *accounts.Service` dan `PublicURL string` pada `Deps`, import `"vaultory/internal/accounts"`, lalu ganti grup terautentikasi kosong dengan:
+Edit `internal/api/router.go`: tambah field `Accounts *accounts.Service` pada `Deps` (tanpa `PublicURL`; redirect URI sudah ada di dalam Service), import `"vaultory/internal/accounts"`, lalu ganti grup terautentikasi kosong dengan:
 ```go
-		// callback OAuth publik (dilindungi state sekali-pakai, bukan sesi)
 		if d.Accounts != nil {
-			ah := accountHandlers{svc: d.Accounts, publicURL: d.PublicURL}
+			ah := accountHandlers{svc: d.Accounts}
+			// callback OAuth publik (dilindungi state sekali-pakai, bukan sesi)
 			r.Get("/oauth/gdrive/callback", ah.gdriveCallback)
-		}
 
-		r.Group(func(r chi.Router) {
-			r.Use(requireAuth(d.Auth))
-			if d.Accounts != nil {
-				ah := accountHandlers{svc: d.Accounts, publicURL: d.PublicURL}
+			r.Group(func(r chi.Router) {
+				r.Use(requireAuth(d.Auth))
 				r.Route("/storage-accounts", func(r chi.Router) {
 					r.Get("/", ah.list)
 					r.Post("/", ah.create)
@@ -4042,28 +4254,30 @@ Edit `internal/api/router.go`: tambah field `Accounts *accounts.Service` dan `Pu
 						r.Post("/gdrive/authorize", ah.gdriveAuthorize)
 					})
 				})
-			}
-		})
+			})
+		}
 ```
-(Ganti blok `r.Group(...)` kosong "Rute terautentikasi lain" yang ada.)
+(Pertahankan blok `r.Group(...)` terautentikasi kosong "Rute terautentikasi lain" yang sudah ada bila masih diperlukan plan berikutnya.)
 
-Edit `internal/app/app.go`: buat box dan service, lalu teruskan ke router:
+Edit `internal/app/app.go`: buat box dan service dengan redirect URI yang dihitung sekali dari config, lalu teruskan ke router:
 ```go
 	box, err := secret.NewBox(key)
 	if err != nil { // gagal cepat bila key tidak valid
 		return err
 	}
-	accountSvc := accounts.NewService(accounts.NewStore(db, box), accounts.NewFactory())
+	redirectURL := cfg.OAuthRedirectURL()
+	accountSvc := accounts.NewService(accounts.NewStore(db, box), accounts.NewFactory(), redirectURL)
+	log.Info("google drive oauth redirect uri (register this in Google Cloud Console)", "uri", redirectURL)
 ```
 (ganti pengecekan `if _, err := secret.NewBox(key)` sebelumnya), tambah import `"vaultory/internal/accounts"`, dan ubah pembuatan router:
 ```go
-		Handler: api.NewRouter(api.Deps{Auth: authSvc, Accounts: accountSvc, Version: version, PublicURL: cfg.Server.PublicURL}),
+		Handler: api.NewRouter(api.Deps{Auth: authSvc, Accounts: accountSvc, Version: version}),
 ```
 
 - [ ] **Step 7: Jalankan seluruh test**
 
-Run: `gofmt -w internal && go vet ./... && go test ./... -count=1`
-Expected: PASS semua. Status create adalah 201 (test menerima 200 atau 201).
+Run: `gofmt -w internal && go vet ./... && go test ./... -race -count=1`
+Expected: PASS semua. Status create adalah 201; validasi 422.
 
 - [ ] **Step 8: Smoke test manual dua akun sejenis**
 
@@ -4088,6 +4302,6 @@ git commit -m "feat(api): storage account endpoints with multi-account support, 
 ## Self-Review (Plan 3)
 
 - **Spec coverage:** §8.1 interface (+`Stat`); §8.2 banyak akun per provider (store, uji multi-akun, token terpisah, hapus diblokir bila dipakai); §8.3 konfigurasi dan rahasia per provider (Task 1, 4–7), SFTP host key wajib + pemindai + konfirmasi lewat `HostKeyError`, GDrive OAuth per akun dengan scope minimum, Local tulis `.partial` + rename + anti-traversal, FTP/SFTP unggah `.partial` + rename, S3/R2 multipart via `manager`; §11 SSRF (`SafeDialer`), rahasia terenkripsi dan tidak pernah dikembalikan (test eksplisit); §12 endpoint `/storage-accounts*`, `/oauth/gdrive/callback`. Verifikasi pasca-upload tersedia lewat `Stat`/ukuran (dipakai worker di Plan 4b).
-- **Placeholder scan:** tidak ada TBD. Dua catatan eksplisit: (1) `handlers_accounts.go` Step 5 meminta penghapusan baris penahan import; (2) variabel `ssh` di `sftp.connect` ditandai untuk di-rename bila linter mengeluh. Library FTP punya kriteria penerimaan dan jalur fallback yang terbatas pada satu file.
-- **Konsistensi tipe:** `storage.Provider/Object/Secrets/HostKeyError/ErrNotFound`, `accounts.Account/Input/PublicAccount/Provider*`, `accounts.ProviderFactory` (dipakai Plan 4b), `accounts.Service` (`List/Get/Create/Update/Delete/Test/TestInput/GDriveAuthURL/GDriveCallback`), `accounts.InUseError/ValidationError/ErrNotFound/ErrNameTaken/ErrBadState` konsisten antar task. `New(cfg, storage.Secrets)` seragam di semua provider.
+- **Placeholder scan:** tidak ada TBD. Satu catatan eksplisit: variabel `ssh` di `sftp.connect` ditandai untuk di-rename bila linter mengeluh. Library FTP punya kriteria penerimaan dan jalur fallback yang terbatas pada satu file.
+- **Konsistensi tipe:** `storage.Provider/Object/Secrets/HostKeyError/ErrNotFound`, `accounts.Account/Input/PublicAccount/Provider*`, `accounts.ProviderFactory` (dipakai Plan 4b), `accounts.NewService(store, factory, redirectURL)` dan `accounts.Service` (`List/Get/Create/Update/Delete/Test/TestInput(ctx, id, in)/ScanSFTPHostKey/GDriveAuthURL(ctx, id)/GDriveCallback(ctx, state, code)`), `accounts.UserMessage`, `accounts.InUseError` dan sentinel `ErrInvalid/ErrNotFound/ErrNameTaken/ErrBadState/ErrSecretsUnreadable/ErrExchangeFailed/ErrScanFailed` konsisten antar task. `New(cfg, storage.Secrets)` seragam di semua provider.
 - **Risiko untuk diverifikasi saat eksekusi:** (1) API `goftp` dan nama field `RequestChecksumCalculation` pada SDK AWS bergantung versi; kompilasi akan menunjukkan penyesuaian kecil. (2) Test SFTP in-process dilewati di Windows. (3) Google Drive hanya bisa diuji manual (butuh kredensial); logika murni (escape, split key, URL otorisasi, validasi) diuji unit.
