@@ -280,18 +280,22 @@ func (s *Store) ListScheduled(ctx context.Context) ([]Job, error) {
 }
 
 // Update mengganti seluruh definisi job (semantik PUT) dan destinasinya secara atomik.
+// Pengecualian: Input.Enabled == nil mempertahankan nilai enabled saat ini (dibaca di transaksi
+// tulis yang sama); non-nil menimpanya. Ini berbeda dari Create, tempat nil berarti aktif.
 func (s *Store) Update(ctx context.Context, id string, in Input) (Job, error) {
 	if err := normalize(&in); err != nil {
 		return Job{}, err
 	}
-	enabled := in.Enabled == nil || *in.Enabled
 	err := s.withWriteTx(ctx, func(c *sql.Conn) error {
-		var exists int
-		if err := c.QueryRowContext(ctx, `SELECT count(*) FROM backup_jobs WHERE id = ?`, id).Scan(&exists); err != nil {
+		var current int
+		if err := c.QueryRowContext(ctx, `SELECT enabled FROM backup_jobs WHERE id = ?`, id).Scan(&current); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
 			return err
 		}
-		if exists == 0 {
-			return ErrNotFound
+		enabled := current == 1
+		if in.Enabled != nil {
+			enabled = *in.Enabled
 		}
 		if err := checkReferences(ctx, c, in); err != nil {
 			return err
@@ -319,7 +323,12 @@ func (s *Store) Update(ctx context.Context, id string, in Input) (Job, error) {
 }
 
 // Delete menolak bila masih ada eksekusi queued/running (ErrBusy). Riwayat eksekusi ikut terhapus
-// (cascade). Pemeriksaan dan DELETE atomik; pelanggaran FK lain dipetakan ke InUseError kosong.
+// (cascade).
+//
+// PERINGATAN: menghapus job meng-cascade riwayat eksekusi dan record artefak di DB, tetapi TIDAK
+// menghapus objek remote di storage; objek tersebut menjadi tidak terkelola (tak ada lagi record
+// yang merujuknya, sehingga retensi tidak akan membersihkannya). Pemanggil/UI sebaiknya
+// memperingatkan user sebelum menghapus. Pemeriksaan dan DELETE atomik; pelanggaran FK lain dipetakan ke InUseError kosong.
 func (s *Store) Delete(ctx context.Context, id string) error {
 	err := s.withWriteTx(ctx, func(c *sql.Conn) error {
 		var active int

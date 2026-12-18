@@ -1,9 +1,12 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 	_ "time/tzdata" // zona waktu tersedia juga di Windows/minimal container
@@ -66,6 +69,27 @@ func checkOptionalInt(name string, p *int, max int) error {
 	return nil
 }
 
+// canonicalFilesConfig memvalidasi files_config lewat files.ParseConfig, menolak data setelah
+// nilai JSON pertama, lalu mengembalikan bentuk ringkas (tanpa whitespace berlebih) untuk disimpan.
+func canonicalFilesConfig(raw json.RawMessage) (json.RawMessage, error) {
+	if _, err := files.ParseConfig(string(raw)); err != nil {
+		return nil, bad("%v", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var first json.RawMessage
+	if err := dec.Decode(&first); err != nil {
+		return nil, bad("invalid files config: %v", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, bad("invalid files config: unexpected data after the JSON value")
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, first); err != nil {
+		return nil, bad("invalid files config: %v", err)
+	}
+	return json.RawMessage(buf.Bytes()), nil
+}
+
 // normalize menerapkan default dan memvalidasi tanpa menyentuh DB. Input diubah di tempat;
 // slice Destinations disalin sehingga milik pemanggil tidak berubah.
 func normalize(in *Input) error {
@@ -99,9 +123,11 @@ func normalize(in *Input) error {
 		if len(in.FilesConfig) > maxFilesConfig {
 			return bad("files_config is too large")
 		}
-		if _, err := files.ParseConfig(string(in.FilesConfig)); err != nil {
-			return bad("%v", err)
+		canon, err := canonicalFilesConfig(in.FilesConfig)
+		if err != nil {
+			return err
 		}
+		in.FilesConfig = canon
 		in.ConnectionID = ""
 	default:
 		return bad("job_type must be database or files")
@@ -155,6 +181,12 @@ func normalize(in *Input) error {
 			return bad("the same storage account cannot be used twice in one job")
 		}
 		seen[d.AccountID] = true
+		if d.RemoteDir != strings.TrimSpace(d.RemoteDir) {
+			return bad("destination remote_dir must not have leading or trailing whitespace")
+		}
+		if strings.HasPrefix(d.RemoteDir, "/") {
+			return bad("destination remote_dir must be relative (no leading /); leave it empty for the account root")
+		}
 		dir, err := storage.CleanPrefix(d.RemoteDir)
 		if err != nil {
 			return bad("destination remote_dir is invalid: %v", err)

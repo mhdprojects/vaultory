@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -95,6 +96,10 @@ func TestValidationFailures(t *testing.T) {
 	conn, a1, _ := seed(t, db)
 	s := NewStore(db)
 	zero, big, neg := 0, 10001, -1
+	manyDests := make([]Destination, 21)
+	for i := range manyDests {
+		manyDests[i] = Destination{AccountID: fmt.Sprintf("acc%d", i)}
+	}
 	cases := map[string]func(*Input){
 		"blank name":          func(i *Input) { i.Name = " " },
 		"long name":           func(i *Input) { i.Name = strings.Repeat("é", 65) },
@@ -122,18 +127,46 @@ func TestValidationFailures(t *testing.T) {
 		"traversal remote":  func(i *Input) { i.Destinations = []Destination{{AccountID: a1, RemoteDir: "../x"}} },
 		"bad cron":          func(i *Input) { i.ScheduleCron = "not a cron" },
 		"seconds field":     func(i *Input) { i.ScheduleCron = "*/5 * * * * *" },
-		"sub-minute every":  func(i *Input) { i.ScheduleCron = "@every 30s" },
-		"tz prefix":         func(i *Input) { i.ScheduleCron = "TZ=UTC 0 2 * * *" },
-		"never fires":       func(i *Input) { i.ScheduleCron = "0 0 31 2 *" },
-		"bad timezone":      func(i *Input) { i.Timezone = "Mars/Base" },
-		"local timezone":    func(i *Input) { i.Timezone = "Local" },
-		"zip level":         func(i *Input) { l := 10; i.ZipLevel = &l },
-		"zip negative":      func(i *Input) { i.ZipLevel = &neg },
-		"keep last zero":    func(i *Input) { i.RetentionKeepLast = &zero },
-		"keep last neg":     func(i *Input) { i.RetentionKeepLast = &neg },
-		"keep last huge":    func(i *Input) { i.RetentionKeepLast = &big },
-		"keep days zero":    func(i *Input) { i.RetentionKeepDays = &zero },
-		"keep days huge":    func(i *Input) { d := 36501; i.RetentionKeepDays = &d },
+		"six field seconds": func(i *Input) { i.ScheduleCron = "0 0 3 * * *" },
+		"every 30s":         func(i *Input) { i.ScheduleCron = "@every 30s" },
+		"TZ= prefix":        func(i *Input) { i.ScheduleCron = "TZ=UTC 0 3 * * *" },
+		"CRON_TZ= prefix":   func(i *Input) { i.ScheduleCron = "CRON_TZ=Asia/Jakarta 0 3 * * *" },
+		"too many dests":    func(i *Input) { i.Destinations = manyDests },
+		"files config huge": func(i *Input) {
+			i.Type = TypeFiles
+			i.ConnectionID = ""
+			i.FilesConfig = json.RawMessage(`{"paths":["` + strings.Repeat("a", 64<<10) + `"]}`)
+		},
+		"files trailing junk": func(i *Input) {
+			i.Type = TypeFiles
+			i.ConnectionID = ""
+			p, _ := json.Marshal(t.TempDir())
+			i.FilesConfig = json.RawMessage(`{"paths":[` + string(p) + `]} junk`)
+		},
+		"files two values": func(i *Input) {
+			i.Type = TypeFiles
+			i.ConnectionID = ""
+			p, _ := json.Marshal(t.TempDir())
+			i.FilesConfig = json.RawMessage(`{"paths":[` + string(p) + `]}{"paths":[]}`)
+		},
+		"remote whitespace only": func(i *Input) { i.Destinations = []Destination{{AccountID: a1, RemoteDir: "  "}} },
+		"remote leading space":   func(i *Input) { i.Destinations = []Destination{{AccountID: a1, RemoteDir: " pg"}} },
+		"remote trailing space":  func(i *Input) { i.Destinations = []Destination{{AccountID: a1, RemoteDir: "pg "}} },
+		"remote slash":           func(i *Input) { i.Destinations = []Destination{{AccountID: a1, RemoteDir: "/"}} },
+		"remote double slash":    func(i *Input) { i.Destinations = []Destination{{AccountID: a1, RemoteDir: "//"}} },
+		"remote leading slash":   func(i *Input) { i.Destinations = []Destination{{AccountID: a1, RemoteDir: "/pg"}} },
+		"sub-minute every":       func(i *Input) { i.ScheduleCron = "@every 30s" },
+		"tz prefix":              func(i *Input) { i.ScheduleCron = "TZ=UTC 0 2 * * *" },
+		"never fires":            func(i *Input) { i.ScheduleCron = "0 0 31 2 *" },
+		"bad timezone":           func(i *Input) { i.Timezone = "Mars/Base" },
+		"local timezone":         func(i *Input) { i.Timezone = "Local" },
+		"zip level":              func(i *Input) { l := 10; i.ZipLevel = &l },
+		"zip negative":           func(i *Input) { i.ZipLevel = &neg },
+		"keep last zero":         func(i *Input) { i.RetentionKeepLast = &zero },
+		"keep last neg":          func(i *Input) { i.RetentionKeepLast = &neg },
+		"keep last huge":         func(i *Input) { i.RetentionKeepLast = &big },
+		"keep days zero":         func(i *Input) { i.RetentionKeepDays = &zero },
+		"keep days huge":         func(i *Input) { d := 36501; i.RetentionKeepDays = &d },
 	}
 	for name, mut := range cases {
 		in := dbInput(conn, a1)
@@ -368,5 +401,119 @@ func TestUserMessage(t *testing.T) {
 	}
 	if UserMessage(&InUseError{}) == "" {
 		t.Fatal("InUseError message empty")
+	}
+}
+
+func TestUpdateEnabledNilPreservesCurrent(t *testing.T) {
+	db := dbtest.New(t)
+	conn, a1, _ := seed(t, db)
+	s := NewStore(db)
+	ctx := context.Background()
+	off := false
+	in := dbInput(conn, a1)
+	in.Enabled = &off
+	j, err := s.Create(ctx, in)
+	if err != nil || j.Enabled {
+		t.Fatalf("create disabled: %+v %v", j, err)
+	}
+	in = dbInput(conn, a1)
+	in.Name = "Renamed"
+	upd, err := s.Update(ctx, j.ID, in) // Enabled nil: pertahankan nilai sekarang
+	if err != nil || upd.Enabled {
+		t.Fatalf("nil must preserve disabled: %+v %v", upd, err)
+	}
+	on := true
+	in.Enabled = &on
+	if upd, err = s.Update(ctx, j.ID, in); err != nil || !upd.Enabled {
+		t.Fatalf("explicit true must enable: %+v %v", upd, err)
+	}
+	in.Enabled = nil
+	if upd, err = s.Update(ctx, j.ID, in); err != nil || !upd.Enabled {
+		t.Fatalf("nil must preserve enabled: %+v %v", upd, err)
+	}
+	in.Enabled = &off
+	if upd, err = s.Update(ctx, j.ID, in); err != nil || upd.Enabled {
+		t.Fatalf("explicit false must disable: %+v %v", upd, err)
+	}
+}
+
+func TestFilesConfigStoredCanonical(t *testing.T) {
+	db := dbtest.New(t)
+	_, a1, _ := seed(t, db)
+	p, _ := json.Marshal(t.TempDir())
+	raw := "  " + string(rune(10)) + `{"paths": [` + string(p) + `]}` + string(rune(10)) + " "
+	in := Input{Name: "Docs", Type: TypeFiles, FilesConfig: json.RawMessage(raw),
+		Destinations: []Destination{{AccountID: a1}}}
+	j, err := NewStore(db).Create(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"paths":[` + string(p) + `]}`; string(j.FilesConfig) != want {
+		t.Fatalf("got %s want %s", j.FilesConfig, want)
+	}
+}
+
+func TestRetentionAndRemoteDirBoundaries(t *testing.T) {
+	db := dbtest.New(t)
+	conn, a1, _ := seed(t, db)
+	s := NewStore(db)
+	kl, kd := 10000, 36500
+	in := dbInput(conn, a1)
+	in.RetentionKeepLast, in.RetentionKeepDays = &kl, &kd
+	if _, err := s.Create(context.Background(), in); err != nil {
+		t.Fatalf("upper bounds must be accepted: %v", err)
+	}
+	in = dbInput(conn, a1)
+	in.Name = "root"
+	in.Destinations[0].RemoteDir = ""
+	j, err := s.Create(context.Background(), in)
+	if err != nil || j.Destinations[0].RemoteDir != "" {
+		t.Fatalf("empty remote_dir (account root) must be accepted: %+v %v", j, err)
+	}
+	in = dbInput(conn, a1)
+	in.Name = "max dests"
+	in.Destinations = nil
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("m%d", i)
+		db.Exec(`INSERT INTO storage_accounts(id,name,provider,created_at,updated_at) VALUES(?,?, 'gdrive','x','x')`, id, id)
+		in.Destinations = append(in.Destinations, Destination{AccountID: id})
+	}
+	if _, err := s.Create(context.Background(), in); err != nil {
+		t.Fatalf("20 destinations must be accepted: %v", err)
+	}
+}
+
+func TestRealSQLiteForeignKeyErrorsMapToInvalid(t *testing.T) {
+	db := dbtest.New(t)
+	conn, a1, _ := seed(t, db)
+	ctx := context.Background()
+	j, err := NewStore(db).Create(ctx, dbInput(conn, a1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// connection_id tidak ada: lewati pre-check, ambil error sqlite asli.
+	_, err = db.Exec(`UPDATE backup_jobs SET connection_id='nope' WHERE id=?`, j.ID)
+	if err == nil {
+		t.Fatal("expected FK violation (foreign_keys pragma off?)")
+	}
+	if !isForeignKey(err) {
+		t.Fatalf("isForeignKey must match real error: %v", err)
+	}
+	if got := mapJobWriteErr(err); !errors.Is(got, ErrInvalid) || UserMessage(got) != "connection not found" {
+		t.Fatalf("mapJobWriteErr: %v", got)
+	}
+	// account_id tidak ada pada destinasi.
+	c, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, rawErr := c.ExecContext(ctx, `INSERT INTO backup_job_destinations(job_id, account_id, remote_dir) VALUES(?,?,?)`, j.ID, "ghost", "")
+	if !isForeignKey(rawErr) {
+		t.Fatalf("real destination FK error not recognised: %v", rawErr)
+	}
+	werr := writeDestinations(ctx, c, j.ID, []Destination{{AccountID: "ghost"}})
+	if !errors.Is(werr, ErrInvalid) || !strings.Contains(UserMessage(werr), "ghost") {
+		t.Fatalf("writeDestinations: %v", werr)
 	}
 }
