@@ -1,0 +1,58 @@
+package events
+
+import (
+	"testing"
+	"time"
+)
+
+func recv(t *testing.T, ch <-chan Event) Event {
+	t.Helper()
+	select {
+	case e := <-ch:
+		return e
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for event")
+		return Event{}
+	}
+}
+
+func TestPublishReachesAllSubscribers(t *testing.T) {
+	h := NewHub()
+	a, cancelA := h.Subscribe()
+	b, cancelB := h.Subscribe()
+	defer cancelA()
+	defer cancelB()
+	h.Publish(Event{Type: "execution.updated", Data: map[string]any{"id": "1"}})
+	if recv(t, a).Type != "execution.updated" || recv(t, b).Type != "execution.updated" {
+		t.Fatal("both subscribers must receive the event")
+	}
+}
+
+func TestCancelStopsDelivery(t *testing.T) {
+	h := NewHub()
+	ch, cancel := h.Subscribe()
+	cancel()
+	h.Publish(Event{Type: "x"})
+	if _, ok := <-ch; ok {
+		t.Fatal("channel must be closed after cancel")
+	}
+	cancel() // idempoten
+}
+
+func TestSlowSubscriberDoesNotBlockPublisher(t *testing.T) {
+	h := NewHub()
+	_, cancel := h.Subscribe() // tidak pernah membaca
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 1000; i++ {
+			h.Publish(Event{Type: "x"})
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("publisher blocked by slow subscriber")
+	}
+}
