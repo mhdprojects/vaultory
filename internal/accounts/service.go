@@ -2,10 +2,15 @@ package accounts
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"sort"
 	"strings"
 	"time"
+
+	"golang.org/x/oauth2"
 
 	"vaultory/internal/storage"
 	"vaultory/internal/storage/gdrive"
@@ -15,9 +20,17 @@ import (
 // ErrBadState: state OAuth tidak dikenal, kedaluwarsa, atau sudah dipakai (API: 400).
 var ErrBadState = errors.New("accounts: invalid or expired oauth state")
 
+// ErrExchangeFailed: penukaran code OAuth ke token gagal (pesan asli tersanitasi, tidak untuk ditampilkan mentah).
+var ErrExchangeFailed = errors.New("accounts: oauth token exchange failed")
+
+// ErrScanFailed: koneksi/handshake/dial saat scan host key gagal (termasuk alamat diblokir dan timeout).
+var ErrScanFailed = errors.New("accounts: host key scan failed")
+
+const unreadableMessage = "stored credentials cannot be decrypted; re-enter them"
+
 const testTimeout = 30 * time.Second
 
-// isValidation: semua kegagalan validasi input membungkus ErrInvalid (API: 400).
+// isValidation: semua kegagalan validasi input membungkus ErrInvalid (API: 422).
 func isValidation(err error) bool { return errors.Is(err, ErrInvalid) }
 
 // TestResult adalah hasil test koneksi. Message tidak pernah memuat rahasia.
@@ -30,31 +43,67 @@ type TestResult struct {
 }
 
 // Service. Pemetaan error untuk API: ErrNotFound→404, ErrNameTaken/*InUseError→409,
-// ErrInvalid (termasuk ErrProviderChange)/ErrBadState→400. Hasil test koneksi, termasuk
+// ErrInvalid (termasuk ErrProviderChange)→422, ErrBadState→400. Hasil test koneksi, termasuk
 // HostKeyError, dikembalikan sebagai TestResult (bukan error).
 type Service struct {
 	store          *Store
 	factory        ProviderFactory
 	oauth          *OAuthStates
 	gdriveRedirect string
+	// exchange menukar code dengan refresh token; default gdrive.Exchange (diganti hanya oleh test).
+	exchange func(ctx context.Context, cfg *oauth2.Config, code, verifier string) (string, error)
 }
 
 // NewService: gdriveRedirectURL adalah redirect URI Google Drive tetap dari konfigurasi server
 // (terdaftar di Google Cloud Console); tidak pernah diturunkan dari data request.
 func NewService(store *Store, factory ProviderFactory, gdriveRedirectURL string) *Service {
-	return &Service{store: store, factory: factory, oauth: NewOAuthStates(), gdriveRedirect: gdriveRedirectURL}
+	return &Service{store: store, factory: factory, oauth: NewOAuthStates(), gdriveRedirect: gdriveRedirectURL,
+		exchange: gdrive.Exchange}
 }
 
 func (s *Service) Store() *Store { return s.store }
 
-// scrub menyensor nilai rahasia dari pesan error.
+// scrub menyensor nilai rahasia (hanya field yang benar-benar rahasia; AccessKey adalah identifier)
+// dari pesan error, termasuk bentuk URL-escaped dan JSON-escaped. Nilai lebih pendek dari 4 karakter
+// dilewati (terlalu banyak false positive) dan nilai terpanjang diganti lebih dulu.
 func scrub(msg string, sec storage.Secrets) string {
-	for _, v := range []string{sec.Password, sec.PrivateKey, sec.Passphrase, sec.ClientSecret, sec.RefreshToken, sec.AccessKey, sec.SecretKey} {
-		if v != "" {
-			msg = strings.ReplaceAll(msg, v, "[REDACTED]")
+	seen := map[string]bool{}
+	var vals []string
+	add := func(v string) {
+		if v != "" && !seen[v] {
+			seen[v] = true
+			vals = append(vals, v)
 		}
 	}
+	for _, v := range []string{sec.Password, sec.PrivateKey, sec.Passphrase, sec.ClientSecret, sec.RefreshToken, sec.SecretKey} {
+		if len(v) < 4 {
+			continue
+		}
+		add(v)
+		add(url.QueryEscape(v))
+		add(url.PathEscape(v))
+		add(strings.ReplaceAll(url.QueryEscape(v), "+", "%20"))
+		if b, err := json.Marshal(v); err == nil {
+			add(string(b[1 : len(b)-1]))
+		}
+		add(jsonNoHTMLEscape(v))
+	}
+	sort.SliceStable(vals, func(i, j int) bool { return len(vals[i]) > len(vals[j]) })
+	for _, v := range vals {
+		msg = strings.ReplaceAll(msg, v, "[REDACTED]")
+	}
 	return msg
+}
+
+func jsonNoHTMLEscape(v string) string {
+	var sb strings.Builder
+	enc := json.NewEncoder(&sb)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(v) != nil {
+		return ""
+	}
+	out := strings.TrimSpace(sb.String())
+	return out[1 : len(out)-1]
 }
 
 // validate memeriksa input dan membangun provider (tanpa jaringan) agar config sampah ditolak sebelum disimpan.
@@ -80,8 +129,9 @@ func (s *Service) Create(ctx context.Context, in Input) (Account, error) {
 	return s.store.Create(ctx, in)
 }
 
+// Update: bila rahasia tersimpan tidak terbaca, rahasia lama dianggap kosong dan diganti input (perbaikan).
 func (s *Service) Update(ctx context.Context, id string, in Input) (Account, error) {
-	cur, err := s.store.Get(ctx, id)
+	cur, err := s.store.get(ctx, id, true)
 	if err != nil {
 		return Account{}, err
 	}
@@ -97,7 +147,7 @@ func (s *Service) Update(ctx context.Context, id string, in Input) (Account, err
 func (s *Service) Delete(ctx context.Context, id string) error { return s.store.Delete(ctx, id) }
 
 func failure(err error, sec storage.Secrets) TestResult {
-	res := TestResult{Message: scrub(err.Error(), sec)}
+	res := TestResult{Message: truncateUTF8(scrub(err.Error(), sec), maxMessageLen)}
 	var hk *storage.HostKeyError
 	if errors.As(err, &hk) {
 		res.HostKeyFingerprint, res.HostKeyMismatch = hk.Fingerprint, hk.Mismatch
@@ -120,29 +170,55 @@ func (s *Service) runTest(ctx context.Context, a Account) TestResult {
 
 // Test menguji akun tersimpan dan mencatat hasilnya.
 func (s *Service) Test(ctx context.Context, id string) (TestResult, error) {
-	a, err := s.store.Get(ctx, id)
+	a, err := s.store.get(ctx, id, true)
 	if err != nil {
 		return TestResult{}, err
 	}
-	res := s.runTest(ctx, a)
+	var res TestResult
+	if a.SecretsUnreadable {
+		res = TestResult{Message: unreadableMessage}
+	} else {
+		res = s.runTest(ctx, a)
+	}
 	if err := s.store.RecordTest(ctx, id, res.OK, res.Message); err != nil {
 		return res, err
 	}
 	return res, nil
 }
 
-// TestInput menguji konfigurasi yang belum disimpan (tidak dipersistensi).
-func (s *Service) TestInput(ctx context.Context, in Input) TestResult {
-	return s.runTest(ctx, Account{Provider: in.Provider, Config: in.Config, Secrets: in.Secrets})
+// TestInput menguji konfigurasi yang belum disimpan (tidak dipersistensi). Bila id != "", rahasia
+// tersimpan akun itu di-merge dengan rahasia input (field kosong memakai nilai tersimpan); akun yang
+// tidak ada menghasilkan OK=false. Rahasia tersimpan yang tidak terbaca dianggap kosong.
+func (s *Service) TestInput(ctx context.Context, id string, in Input) TestResult {
+	secrets := in.Secrets
+	if id != "" {
+		cur, err := s.store.get(ctx, id, true)
+		if errors.Is(err, ErrNotFound) {
+			return TestResult{Message: "storage account not found"}
+		}
+		if err != nil {
+			return TestResult{Message: "could not load stored account"}
+		}
+		if cur.Provider != in.Provider {
+			return TestResult{Message: "provider cannot be changed"}
+		}
+		secrets = cur.Secrets.Merge(in.Secrets)
+	}
+	return s.runTest(ctx, Account{Provider: in.Provider, Config: in.Config, Secrets: secrets})
 }
 
 // ScanSFTPHostKey membaca host key server SFTP (lewat sftp.ScanHostKey/SafeDialer) untuk dikonfirmasi user.
+// host/port tidak valid → ErrInvalid; kegagalan koneksi/handshake/dial → ErrScanFailed.
 func (s *Service) ScanSFTPHostKey(ctx context.Context, host string, port int) (string, error) {
+	host = strings.TrimSpace(host)
+	if host == "" || port < 1 || port > 65535 {
+		return "", fmt.Errorf("%w: host and a port between 1 and 65535 are required", ErrInvalid)
+	}
 	ctx, cancel := context.WithTimeout(ctx, testTimeout)
 	defer cancel()
 	fp, err := sftp.ScanHostKey(ctx, host, port)
 	if err != nil {
-		return "", fmt.Errorf("%w: %s", ErrInvalid, err)
+		return "", fmt.Errorf("%w: %s", ErrScanFailed, truncateUTF8(err.Error(), maxMessageLen))
 	}
 	return fp, nil
 }
@@ -194,11 +270,13 @@ func (s *Service) GDriveCallback(ctx context.Context, state, code string) (strin
 	oc := gdrive.OAuthConfig(cfg.ClientID, a.Secrets.ClientSecret, s.gdriveRedirect)
 	// gdrive.Exchange memakai http.Client SafeDialer, mengirim PKCE verifier, menolak respons tanpa
 	// refresh token, dan mengembalikan error tersanitasi (tanpa client secret/token).
-	refresh, err := gdrive.Exchange(ctx, oc, code, verifier)
+	refresh, err := s.exchange(ctx, oc, code, verifier)
 	if err != nil {
-		return "", fmt.Errorf("token exchange failed: %w", err)
+		return "", fmt.Errorf("%w: %s", ErrExchangeFailed, scrub(err.Error(), a.Secrets))
 	}
-	_, err = s.store.Update(ctx, id, Input{Name: a.Name, Provider: a.Provider, Config: a.Config,
-		Secrets: storage.Secrets{RefreshToken: refresh}})
-	return id, err
+	// Tulis hanya refresh token: nama/config bisa berubah selama exchange (hingga 30 detik).
+	if err := s.store.MergeSecrets(ctx, id, storage.Secrets{RefreshToken: refresh}); err != nil {
+		return "", err
+	}
+	return id, nil
 }

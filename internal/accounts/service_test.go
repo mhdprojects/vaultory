@@ -162,7 +162,7 @@ func TestTestInputDoesNotPersist(t *testing.T) {
 	ff := &fakeFactory{prov: fakeProv{}}
 	svc := newService(t, ff)
 	ctx := context.Background()
-	res := svc.TestInput(ctx, Input{Name: "x", Provider: ProviderLocal, Config: raw(`{}`)})
+	res := svc.TestInput(ctx, "", Input{Name: "x", Provider: ProviderLocal, Config: raw(`{}`)})
 	if !res.OK {
 		t.Fatalf("%+v", res)
 	}
@@ -170,7 +170,7 @@ func TestTestInputDoesNotPersist(t *testing.T) {
 		t.Fatal("TestInput must not persist")
 	}
 	ff.err = errors.New("nope")
-	if res := svc.TestInput(ctx, Input{Provider: ProviderLocal}); res.OK || res.Message != "nope" {
+	if res := svc.TestInput(ctx, "", Input{Provider: ProviderLocal}); res.OK || res.Message != "nope" {
 		t.Fatalf("%+v", res)
 	}
 }
@@ -193,7 +193,7 @@ func TestOAuthStatesSingleUseAndExpiry(t *testing.T) {
 	if len(st) < 32 || v1 == "" {
 		t.Fatalf("state/verifier too weak: %q %q", st, v1)
 	}
-	if st2, v2 := o.New("acc-1"); st2 == st || v2 == v1 {
+	if st2, v2 := o.New("acc-9"); st2 == st || v2 == v1 {
 		t.Fatal("state and verifier must be random per call")
 	}
 	if id, v, ok := o.Consume(st); !ok || id != "acc-1" || v != v1 {

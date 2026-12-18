@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"modernc.org/sqlite"
@@ -22,8 +23,11 @@ import (
 var (
 	ErrNotFound  = errors.New("accounts: not found")
 	ErrNameTaken = errors.New("accounts: name already in use")
-	// ErrInvalid membungkus semua kegagalan validasi input (API: 400).
+	// ErrInvalid membungkus semua kegagalan validasi input (API: 422).
 	ErrInvalid = errors.New("accounts: invalid input")
+	// ErrSecretsUnreadable: secrets_enc gagal didekripsi (korup / kunci salah). Perbaiki dengan Update
+	// yang mengisi ulang rahasia.
+	ErrSecretsUnreadable = errors.New("accounts: stored secrets cannot be decrypted")
 	// ErrProviderChange dikembalikan saat Update mencoba mengganti provider; membungkus ErrInvalid.
 	ErrProviderChange = fmt.Errorf("%w: provider cannot be changed", ErrInvalid)
 )
@@ -46,6 +50,8 @@ type Store struct {
 }
 
 func NewStore(db *sql.DB, box *secret.Box) *Store { return &Store{db: db, box: box, now: time.Now} }
+
+const maxNameLen = 64
 
 const cols = `id, name, provider, config_json, secrets_enc, created_at, updated_at, last_test_at, last_test_ok, last_test_message`
 
@@ -87,7 +93,7 @@ func (s *Store) scan(row interface{ Scan(...any) error }, tolerant bool) (Accoun
 	var err error
 	if a.Secrets, err = s.decrypt(enc); err != nil {
 		if !tolerant {
-			return Account{}, fmt.Errorf("account %s: %w", a.Name, err)
+			return Account{}, fmt.Errorf("account %s: %w: %w", a.Name, ErrSecretsUnreadable, err)
 		}
 		a.Secrets = storage.Secrets{}
 		a.SecretsUnreadable = true
@@ -139,6 +145,9 @@ func validate(in Input) (name, cfg string, err error) {
 	name = strings.TrimSpace(in.Name)
 	if name == "" {
 		return "", "", fmt.Errorf("%w: name is required", ErrInvalid)
+	}
+	if utf8.RuneCountInString(name) > maxNameLen {
+		return "", "", fmt.Errorf("%w: name must be at most %d characters", ErrInvalid, maxNameLen)
 	}
 	for _, r := range name {
 		if unicode.IsControl(r) {
@@ -209,8 +218,11 @@ func (s *Store) Create(ctx context.Context, in Input) (Account, error) {
 	return s.Get(ctx, id)
 }
 
-func (s *Store) Get(ctx context.Context, id string) (Account, error) {
-	a, err := s.scan(s.db.QueryRowContext(ctx, `SELECT `+cols+` FROM storage_accounts WHERE id = ?`, id), false)
+func (s *Store) Get(ctx context.Context, id string) (Account, error) { return s.get(ctx, id, false) }
+
+// get: bila tolerant, rahasia yang tidak terbaca tidak menggagalkan (Secrets kosong, SecretsUnreadable true).
+func (s *Store) get(ctx context.Context, id string, tolerant bool) (Account, error) {
+	a, err := s.scan(s.db.QueryRowContext(ctx, `SELECT `+cols+` FROM storage_accounts WHERE id = ?`, id), tolerant)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
@@ -236,7 +248,8 @@ func (s *Store) List(ctx context.Context) ([]Account, error) {
 	return out, rows.Err()
 }
 
-// Update mengganti nama dan config; rahasia di-merge (field kosong dipertahankan). Provider tidak boleh berubah.
+// Update mengganti nama dan config; rahasia di-merge (field kosong dipertahankan; bila rahasia lama
+// tidak terbaca, rahasia diganti seluruhnya oleh input). Provider tidak boleh berubah.
 // Read-modify-write berjalan dalam satu transaksi write agar tidak menimpa update konkuren.
 func (s *Store) Update(ctx context.Context, id string, in Input) (Account, error) {
 	name, cfg, err := validate(in)
@@ -244,7 +257,8 @@ func (s *Store) Update(ctx context.Context, id string, in Input) (Account, error
 		return Account{}, err
 	}
 	err = s.withWriteTx(ctx, func(c *sql.Conn) error {
-		cur, err := s.scan(c.QueryRowContext(ctx, `SELECT `+cols+` FROM storage_accounts WHERE id = ?`, id), false)
+		// tolerant: akun dengan rahasia tak terbaca boleh diperbaiki; rahasia lama dianggap kosong.
+		cur, err := s.scan(c.QueryRowContext(ctx, `SELECT `+cols+` FROM storage_accounts WHERE id = ?`, id), true)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -312,7 +326,29 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 	})
 }
 
+// MergeSecrets menggabungkan hanya field rahasia non-kosong ke rahasia tersimpan dan menaikkan
+// updated_at; nama dan config tidak disentuh. Gagal dengan ErrSecretsUnreadable bila rahasia lama rusak.
+func (s *Store) MergeSecrets(ctx context.Context, id string, sec storage.Secrets) error {
+	return s.withWriteTx(ctx, func(c *sql.Conn) error {
+		cur, err := s.scan(c.QueryRowContext(ctx, `SELECT `+cols+` FROM storage_accounts WHERE id = ?`, id), false)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		enc, err := s.encrypt(cur.Secrets.Merge(sec))
+		if err != nil {
+			return err
+		}
+		_, err = c.ExecContext(ctx, `UPDATE storage_accounts SET secrets_enc=?, updated_at=? WHERE id=?`,
+			enc, domain.FormatTime(s.now()), id)
+		return err
+	})
+}
+
 func (s *Store) RecordTest(ctx context.Context, id string, ok bool, message string) error {
+	message = truncateUTF8(message, maxMessageLen)
 	v := 0
 	if ok {
 		v = 1

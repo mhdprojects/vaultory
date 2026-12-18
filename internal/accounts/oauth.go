@@ -48,8 +48,8 @@ func (o *OAuthStates) New(accountID string) (state, verifier string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	now := o.now()
-	for k, v := range o.m { // buang yang kedaluwarsa
-		if now.After(v.expires) {
+	for k, v := range o.m { // buang yang kedaluwarsa dan state lama akun yang sama (cap 1 per akun)
+		if now.After(v.expires) || v.accountID == accountID {
 			delete(o.m, k)
 		}
 	}
