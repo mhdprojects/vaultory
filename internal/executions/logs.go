@@ -48,6 +48,7 @@ func (s *Store) AddLog(ctx context.Context, executionID, level, stage, message s
 
 // Logs mengembalikan log dengan id > afterID, urut naik berdasarkan id (keyset, untuk paging dan tailing).
 // afterID < 0 dianggap 0; limit <=0 -> 500, maks 1000.
+// Eksekusi yang tidak dikenal menghasilkan daftar kosong (bukan ErrNotFound); pemanggil memeriksa keberadaan lebih dulu.
 func (s *Store) Logs(ctx context.Context, executionID string, afterID int64, limit int) ([]LogEntry, error) {
 	if limit <= 0 {
 		limit = 500

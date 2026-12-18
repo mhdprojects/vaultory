@@ -484,3 +484,56 @@ func TestTrackedBytes(t *testing.T) {
 		t.Fatalf("deleted copy excluded, total = %d", total)
 	}
 }
+
+func TestSaveArtifactFileNameBoundaries(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+	e := runningExec(t, s, "j1")
+	for _, name := range []string{strings.Repeat("a", 256), ".", ".."} {
+		a := art(e.ID)
+		a.FileName = name
+		if _, err := s.SaveArtifact(ctx, a); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("name %q (len %d) must be rejected, got %v", name, len(name), err)
+		}
+	}
+	a := art(e.ID)
+	a.FileName = strings.Repeat("a", 255)
+	if _, err := s.SaveArtifact(ctx, a); err != nil {
+		t.Fatalf("255-byte name must be accepted: %v", err)
+	}
+}
+
+// seedBulkArtifacts menyisipkan n eksekusi failed berartifact (staged) milik j1 lewat SQL langsung.
+func seedBulkArtifacts(t *testing.T, db *sql.DB, n int) {
+	t.Helper()
+	if _, err := db.Exec(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < ?)
+		INSERT INTO backup_executions(id,job_id,trigger_type,status,queued_at) SELECT 'bx'||i,'j1','manual','failed','x' FROM seq`, n); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < ?)
+		INSERT INTO backup_artifacts(id,execution_id,file_name,size_bytes,sha256,staging_path,created_at)
+		SELECT 'ba'||i,'bx'||i,'f.zip',1,?,'/stage/f.zip',printf('2026-01-01T00:00:00.%06dZ', i) FROM seq`, n, sum64); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestListArtifactsLimitCap(t *testing.T) {
+	s, db := newStore(t)
+	ctx := context.Background()
+	seedBulkArtifacts(t, db, 201)
+	if items, err := s.ListArtifacts(ctx, "", 100000); err != nil || len(items) != 200 {
+		t.Fatalf("limit must be capped at 200: got %d err=%v", len(items), err)
+	}
+	if items, err := s.ListArtifacts(ctx, "", 0); err != nil || len(items) != 50 {
+		t.Fatalf("default limit 50: got %d err=%v", len(items), err)
+	}
+}
+
+func TestStagedArtifactsCap(t *testing.T) {
+	s, db := newStore(t)
+	seedBulkArtifacts(t, db, maxStagedListed+1)
+	l, err := s.StagedArtifacts(context.Background())
+	if err != nil || len(l) != maxStagedListed {
+		t.Fatalf("staged list must be capped at %d: got %d err=%v", maxStagedListed, len(l), err)
+	}
+}

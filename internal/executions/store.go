@@ -282,7 +282,7 @@ func (s *Store) CancelQueued(ctx context.Context, id string) (bool, error) {
 
 // Requeue (retry upload): partial/failed/interrupted → queued, dengan syarat artifact masih ada di staging.
 // Bila job tidak mengizinkan overlap dan ada eksekusi lain (queued/running) dari job yang sama → ErrOverlap.
-// Destinasi failed/skipped/uploading dikembalikan ke pending dengan attempts direset. Atomik dengan guard status.
+// Destinasi failed/skipped/uploading dikembalikan ke pending dengan attempts, bytes_uploaded, dan started_at direset. Atomik dengan guard status.
 func (s *Store) Requeue(ctx context.Context, id string) error {
 	return s.withWriteTx(ctx, func(c *sql.Conn) error {
 		cur, err := currentStatus(ctx, c, id)
@@ -326,7 +326,8 @@ func (s *Store) Requeue(ctx context.Context, id string) error {
 			return ErrInvalidTransition
 		}
 		_, err = c.ExecContext(ctx,
-			`UPDATE execution_destinations SET status='pending', attempts=0, next_retry_at=NULL, error_message='', finished_at=NULL
+			`UPDATE execution_destinations SET status='pending', attempts=0, next_retry_at=NULL, error_message='', finished_at=NULL,
+			 bytes_uploaded=0, started_at=NULL
 			 WHERE execution_id = ? AND status IN ('failed','skipped','uploading')`, id)
 		return err
 	})

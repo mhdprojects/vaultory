@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"vaultory/internal/database/dbtest"
 	"vaultory/internal/domain"
@@ -771,5 +773,99 @@ func TestLastQueuedAtPerJob(t *testing.T) {
 	}
 	if none, _ := s.LastQueuedAt(ctx, "ghost"); none != nil {
 		t.Fatalf("unknown job: %v", none)
+	}
+}
+
+func TestRequeueClearsDestinationProgress(t *testing.T) {
+	s, db := newStore(t)
+	ctx := context.Background()
+	for _, a := range []string{"acc1", "acc2"} {
+		seedAccount(t, db, a)
+	}
+	e := failedWithArtifact(t, s, db, "j1", "a1")
+	seedDest(t, db, "d-ok", e.ID, "acc1", "succeeded", 1)
+	seedDest(t, db, "d-fail", e.ID, "acc2", "failed", 2)
+	if _, err := db.Exec(`UPDATE execution_destinations SET bytes_uploaded=77, started_at='2026-01-01T00:00:00Z'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Requeue(ctx, e.ID); err != nil {
+		t.Fatal(err)
+	}
+	var bytes int64
+	var started sql.NullString
+	if err := db.QueryRow(`SELECT bytes_uploaded, started_at FROM execution_destinations WHERE id='d-fail'`).Scan(&bytes, &started); err != nil {
+		t.Fatal(err)
+	}
+	if bytes != 0 || started.Valid {
+		t.Fatalf("reset destination must clear progress: bytes=%d started=%v", bytes, started)
+	}
+	if err := db.QueryRow(`SELECT bytes_uploaded, started_at FROM execution_destinations WHERE id='d-ok'`).Scan(&bytes, &started); err != nil {
+		t.Fatal(err)
+	}
+	if bytes != 77 || !started.Valid {
+		t.Fatalf("succeeded destination must be untouched: bytes=%d started=%v", bytes, started)
+	}
+}
+
+func TestTruncateToRuneBoundary(t *testing.T) {
+	cases := []struct {
+		in   string
+		max  int
+		want string
+	}{
+		{"aé", 3, "aé"}, // pas muat
+		{"aéb", 2, "a"}, // rune 2-byte melintasi batas
+		{"a€b", 3, "a"}, // rune 3-byte, batas di tengah
+		{"a€b", 4, "a€"},
+		{"a\U0001F600b", 4, "a"}, // rune 4-byte
+		{"a\U0001F600b", 5, "a\U0001F600"},
+		{"é", 1, ""}, // tidak ada rune utuh yang muat
+		{"abc", 0, ""},
+	}
+	for _, c := range cases {
+		got := truncateTo(c.in, c.max)
+		if got != c.want || !utf8.ValidString(got) || len(got) > c.max {
+			t.Fatalf("truncateTo(%q,%d) = %q want %q", c.in, c.max, got, c.want)
+		}
+	}
+}
+
+func TestMarkDestFailedTruncatesAtBoundary(t *testing.T) {
+	s, db := newStore(t)
+	seedAccount(t, db, "acc1")
+	ctx := context.Background()
+	e := failedWithArtifact(t, s, db, "j1", "a1")
+	seedDest(t, db, "d1", e.ID, "acc1", "uploading", 1)
+	read := func() string {
+		_, _, msg := destState(t, db, "d1")
+		return msg
+	}
+	reset := func() {
+		if _, err := db.Exec(`UPDATE execution_destinations SET status='uploading' WHERE id='d1'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exact := strings.Repeat("a", maxErrLen)
+	if err := s.MarkDestFailed(ctx, "d1", exact, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got != exact {
+		t.Fatalf("2000-byte message must be stored whole, got %d bytes", len(got))
+	}
+	reset()
+	if err := s.MarkDestFailed(ctx, "d1", exact+"b", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(); got != exact {
+		t.Fatalf("2001-byte message must be cut to %d, got %d", maxErrLen, len(got))
+	}
+	reset()
+	straddle := strings.Repeat("a", maxErrLen-1) + "étail" // rune 2-byte melintasi batas 2000
+	if err := s.MarkDestFailed(ctx, "d1", straddle, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := read()
+	if !utf8.ValidString(got) || got != strings.Repeat("a", maxErrLen-1) {
+		t.Fatalf("straddling rune must be dropped: len=%d valid=%v", len(got), utf8.ValidString(got))
 	}
 }
