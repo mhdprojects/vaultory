@@ -39,16 +39,21 @@ func parseNullTime(n sql.NullString) *time.Time {
 	return &t
 }
 
-// truncateMsg memotong pesan di batas rune agar tetap UTF-8 valid.
-func truncateMsg(m string) string {
-	if len(m) <= maxErrLen {
+// maxLogLen membatasi panjang satu pesan log (byte).
+const maxLogLen = 4096
+
+// truncateMsg memotong pesan error di batas rune agar tetap UTF-8 valid.
+func truncateMsg(m string) string { return truncateTo(m, maxErrLen) }
+
+// truncateTo memotong m menjadi paling banyak max byte tanpa memecah rune.
+func truncateTo(m string, max int) string {
+	if len(m) <= max {
 		return m
 	}
-	m = m[:maxErrLen]
-	for !utf8.ValidString(m) && len(m) > 0 {
-		m = m[:len(m)-1]
+	for max > 0 && !utf8.RuneStart(m[max]) {
+		max--
 	}
-	return m
+	return m[:max]
 }
 
 // withWriteTx menjalankan fn dalam transaksi BEGIN IMMEDIATE (penulis diserialisasi sejak awal).

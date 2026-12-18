@@ -15,6 +15,8 @@ var (
 	ErrInvalidTransition = errors.New("executions: invalid status transition")
 	ErrNoArtifact        = errors.New("executions: no staged artifact available for retry")
 	ErrInvalidInput      = errors.New("executions: invalid input")
+	ErrArtifactExists    = errors.New("executions: execution already has an artifact")
+	ErrDestinationExists = errors.New("executions: destination already exists for this execution and account")
 )
 
 type Execution struct {
