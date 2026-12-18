@@ -1,6 +1,7 @@
 package files
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -33,6 +34,9 @@ func Walk(root string, cfg Config, rules Rules, onFile func(Entry) error) ([]Ski
 		return nil, err
 	}
 	if !st.IsDir() { // root berupa satu file
+		if err := checkRegularRoot(root, st.Mode()); err != nil {
+			return nil, err
+		}
 		return nil, onFile(Entry{Rel: filepath.Base(rootReal), Abs: rootReal, Info: st})
 	}
 
@@ -109,4 +113,12 @@ func Walk(root string, cfg Config, rules Rules, onFile func(Entry) error) ([]Ski
 		return onFile(Entry{Rel: rel, Abs: abs, Info: info})
 	})
 	return skipped, err
+}
+
+// checkRegularRoot menolak root non-direktori yang bukan file biasa (FIFO, device, socket).
+func checkRegularRoot(root string, mode fs.FileMode) error {
+	if !mode.IsRegular() {
+		return fmt.Errorf("files: root %q is not a regular file or directory", root)
+	}
+	return nil
 }

@@ -2,6 +2,7 @@ package files
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -30,17 +31,25 @@ func TestParseConfigOverrides(t *testing.T) {
 }
 
 func TestParseConfigInvalid(t *testing.T) {
-	bad := []string{
-		`{}`,
-		`{"paths":[]}`,
-		`{"paths":["relative/dir"]}`,
-		`{"paths":["` + "/" + `"],"symlinks":"preserve"}`,
-		`{"paths":["/"],"unknown":1}`,
-		`not json`,
+	p := jsonString(t.TempDir())
+	cases := []struct{ name, raw, want string }{
+		{"empty object", `{}`, "at least one path"},
+		{"empty paths", `{"paths":[]}`, "at least one path"},
+		{"relative path", `{"paths":["relative/dir"]}`, "must be absolute"},
+		{"invalid symlinks", `{"paths":[` + p + `],"symlinks":"preserve"}`, "symlinks must be"},
+		{"unknown field", `{"paths":[` + p + `],"unknown":1}`, "unknown field"},
+		{"not json", `not json`, "invalid files config"},
+		{"bad exclude glob", `{"paths":[` + p + `],"exclude":["[abc"]}`, `"[abc"`},
+		{"bad include glob", `{"paths":[` + p + `],"include":["ok","[x"]}`, `"[x"`},
 	}
-	for _, raw := range bad {
-		if _, err := ParseConfig(raw); err == nil {
-			t.Errorf("expected error for %s", raw)
+	for _, c := range cases {
+		_, err := ParseConfig(c.raw)
+		if err == nil {
+			t.Errorf("%s: expected error", c.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: error %q does not contain %q", c.name, err, c.want)
 		}
 	}
 }

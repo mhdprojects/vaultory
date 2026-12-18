@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
 )
 
@@ -41,6 +42,13 @@ func ParseConfig(raw string) (Config, error) {
 	for _, p := range cfg.Paths {
 		if !filepath.IsAbs(p) {
 			return Config{}, fmt.Errorf("files config: path %q must be absolute", p)
+		}
+	}
+	for _, list := range [][]string{cfg.Include, cfg.Exclude} {
+		for _, pat := range list {
+			if _, err := path.Match(pat, ""); errors.Is(err, path.ErrBadPattern) {
+				return Config{}, fmt.Errorf("files config: invalid glob pattern %q: %w", pat, err)
+			}
 		}
 	}
 	switch cfg.Symlinks {

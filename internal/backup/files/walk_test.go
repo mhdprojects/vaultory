@@ -1,6 +1,7 @@
 package files
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -108,5 +109,16 @@ func TestWalkSymlinkPolicies(t *testing.T) {
 	}
 	if len(skipped) != 1 { // symlink ke direktori tetap dilewati
 		t.Fatalf("expected dir symlink skipped, got %v", skipped)
+	}
+}
+
+func TestRootFileModeRejectsNonRegular(t *testing.T) {
+	for _, m := range []fs.FileMode{fs.ModeNamedPipe, fs.ModeDevice, fs.ModeDevice | fs.ModeCharDevice, fs.ModeSocket} {
+		if err := checkRegularRoot("x", m); err == nil {
+			t.Errorf("mode %v: expected error", m)
+		}
+	}
+	if err := checkRegularRoot("x", 0o644); err != nil {
+		t.Errorf("regular: %v", err)
 	}
 }
