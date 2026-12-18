@@ -30,11 +30,21 @@ func (s *Service) CheckNow(ctx context.Context, connectionID string, t domain.DB
 	cctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 	res := s.check(cctx, t)
+	if ctx.Err() != nil {
+		// Dibatalkan pemanggil (shutdown / request batal): hasilnya bukan kondisi database yang
+		// sebenarnya, jadi jangan dicatat ke riwayat dan jangan memicu onChange.
+		return res
+	}
+	s.record(ctx, connectionID, res)
+	return res
+}
+
+// record menyimpan hasil (dengan konteks bebas-batal) dan memicu onChange bila status berubah.
+func (s *Service) record(ctx context.Context, connectionID string, res domain.HealthResult) {
 	changed, err := s.store.Save(context.WithoutCancel(ctx), connectionID, res)
 	if err == nil && changed && s.onChange != nil {
 		s.onChange(connectionID, res)
 	}
-	return res
 }
 
 // CheckTarget memeriksa target yang belum disimpan; hasilnya tidak dipersist.

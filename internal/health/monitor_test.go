@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -160,8 +161,64 @@ func TestRunOnceRecoversPanickingCheck(t *testing.T) {
 	}
 	svc := NewService(check, store, nil)
 	m := NewMonitor(fakeSource{[]Monitored{mon("c1", "boom", time.Minute), mon("c2", "h2", time.Minute)}}, svc, store, 1, 7, quiet())
-	m.RunOnce(context.Background()) // tidak boleh panic
+	ctx := context.Background()
+	m.RunOnce(ctx) // tidak boleh panic
 	if len(checked) != 1 || checked[0] != "h2" {
 		t.Fatalf("checked = %v, want h2 checked despite panic", checked)
+	}
+	// panic dicatat sebagai unhealthy agar interval tetap dihormati
+	r, err := store.Latest(ctx, "c1")
+	if err != nil || r == nil || r.Status != domain.Unhealthy || !strings.Contains(r.Message, "panic") {
+		t.Fatalf("panic result not stored as unhealthy: %+v err=%v", r, err)
+	}
+	m.RunOnce(ctx) // dalam interval: tidak ada yang dicek ulang
+	if len(checked) != 1 {
+		t.Fatalf("checked = %v, nothing must be re-checked within interval", checked)
+	}
+}
+
+func TestCheckNowCancelledDuringCheckSavesNothing(t *testing.T) {
+	db := dbtest.New(t)
+	seedConn(t, db, "c1")
+	store := NewStore(db)
+	ctx, cancel := context.WithCancel(context.Background())
+	var changes []string
+	check := func(cctx context.Context, tg domain.DBTarget) domain.HealthResult {
+		cancel() // shutdown / request dibatalkan selagi pengecekan berjalan
+		<-cctx.Done()
+		return domain.HealthResult{Status: domain.Unhealthy, Message: cctx.Err().Error()}
+	}
+	svc := NewService(check, store, func(id string, r domain.HealthResult) { changes = append(changes, id) })
+	svc.CheckNow(ctx, "c1", domain.DBTarget{Host: "h"})
+	if h, _ := store.History(context.Background(), "c1", 10); len(h) != 0 {
+		t.Fatalf("cancelled check must not be saved: %+v", h)
+	}
+	if len(changes) != 0 {
+		t.Fatalf("onChange must not fire on cancelled check: %v", changes)
+	}
+}
+
+func TestRunOnceStopsStartingChecksAfterCancel(t *testing.T) {
+	db := dbtest.New(t)
+	list := []Monitored{mon("c1", "h1", time.Minute), mon("c2", "h2", time.Minute), mon("c3", "h3", time.Minute)}
+	for _, c := range list {
+		seedConn(t, db, c.ID)
+	}
+	store := NewStore(db)
+	ctx, cancel := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	var checked []string
+	check := func(cctx context.Context, tg domain.DBTarget) domain.HealthResult {
+		mu.Lock()
+		checked = append(checked, tg.Host)
+		mu.Unlock()
+		cancel()
+		<-cctx.Done()
+		return domain.HealthResult{Status: domain.Unhealthy}
+	}
+	m := NewMonitor(fakeSource{list}, NewService(check, store, nil), store, 1, 7, quiet())
+	m.RunOnce(ctx) // harus kembali; tidak memulai pengecekan baru setelah ctx dibatalkan
+	if len(checked) != 1 {
+		t.Fatalf("checked = %v, want only first check", checked)
 	}
 }

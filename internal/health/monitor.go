@@ -2,6 +2,7 @@ package health
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"runtime/debug"
 	"sync"
@@ -70,16 +71,45 @@ func (m *Monitor) RunOnce(ctx context.Context) {
 			continue
 		}
 		c := c
-		sem <- struct{}{}
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			// slot mungkin sudah diambil bersamaan dengan pembatalan; tidak memulai pengecekan baru
+			break
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			defer m.recoverPanic("check " + c.Name)
+			defer m.recoverCheckPanic(ctx, c)
 			m.svc.CheckNow(ctx, c.ID, c.Target)
 		}()
 	}
 	wg.Wait()
+}
+
+// recoverCheckPanic memulihkan panic dari satu pengecekan dan mencatatnya sebagai unhealthy agar
+// interval koneksi tetap dihormati (tanpa ini koneksi dicek ulang setiap tick).
+func (m *Monitor) recoverCheckPanic(ctx context.Context, c Monitored) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	m.log.Error("health monitor: panic recovered", "where", "check "+c.Name, "panic", r, "stack", string(debug.Stack()))
+	if ctx.Err() != nil {
+		return
+	}
+	defer m.recoverPanic("record panic " + c.Name)
+	msg := fmt.Sprintf("health check panic: %v", r)
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	m.svc.record(context.WithoutCancel(ctx), c.ID, domain.HealthResult{Status: domain.Unhealthy, Message: msg})
 }
 
 // Prune menghapus riwayat lama (retention hari) dan membatasi 500 baris per koneksi.
