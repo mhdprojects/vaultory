@@ -1759,7 +1759,9 @@ git commit -m "feat(storage/objstore): s3 and r2 provider with multipart upload"
 
 - [ ] **Step 1: Dependensi**
 
-Run: `go get github.com/pkg/sftp golang.org/x/crypto/ssh`
+Run: `GOTOOLCHAIN=local go get golang.org/x/crypto@v0.55.0 github.com/pkg/sftp@v1.13.13 && GOTOOLCHAIN=local go mod tidy`
+
+Catatan: versi di-pin (`golang.org/x/crypto@v0.55.0 github.com/pkg/sftp@v1.13.13`) agar `go get` tidak menaikkan direktif `go` di `go.mod` (versi terbaru x/crypto mensyaratkan Go 1.26). Direktif harus tetap `go 1.25.5`; periksa `git diff go.mod` setelah tidy dan pulihkan bila berubah.
 
 - [ ] **Step 2: Test (gagal dulu)**
 
@@ -2308,7 +2310,9 @@ git commit -m "feat(storage/sftp): sftp provider with mandatory host key verific
 
 - [ ] **Step 1: Dependensi**
 
-Run: `go get github.com/secsy/goftp`
+Run: `GOTOOLCHAIN=local go get github.com/secsy/goftp`
+
+Catatan: dependensi tidak boleh mengubah direktif `go` di `go.mod` (tetap `go 1.25.5`). Jalankan dengan `GOTOOLCHAIN=local`, pin versi yang kompatibel bila perlu (`go get pkg@vX.Y.Z`), dan periksa `git diff go.mod` setelah `go mod tidy`.
 
 Kriteria penerimaan library (spike singkat sebelum lanjut): mendukung FTPS explicit/implicit, passive mode, `Rename`, `Stat`, `ReadDir`, `Delete`. Bila `goftp` gagal salah satunya saat kompilasi atau test integrasi (Step 5), pilih library lain yang lolos dan ubah **hanya** file `ftp.go` (antarmuka `storage.Provider` tidak berubah).
 
@@ -2751,7 +2755,9 @@ git commit -m "feat(storage/ftp): ftp/ftps provider (explicit and implicit tls)"
 
 - [ ] **Step 1: Dependensi**
 
-Run: `go get google.golang.org/api/drive/v3 google.golang.org/api/option golang.org/x/oauth2 golang.org/x/oauth2/google`
+Run: `GOTOOLCHAIN=local go get google.golang.org/api/drive/v3 google.golang.org/api/option golang.org/x/oauth2 golang.org/x/oauth2/google`
+
+Catatan: dependensi tidak boleh mengubah direktif `go` di `go.mod` (tetap `go 1.25.5`). Jalankan dengan `GOTOOLCHAIN=local`, pin versi yang kompatibel bila perlu (`go get pkg@vX.Y.Z`), dan periksa `git diff go.mod` setelah `go mod tidy`.
 
 - [ ] **Step 2: Test unit (gagal dulu)**
 
