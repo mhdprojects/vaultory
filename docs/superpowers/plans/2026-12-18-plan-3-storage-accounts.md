@@ -3316,19 +3316,25 @@ func TestOAuthStatesSingleUseAndExpiry(t *testing.T) {
 	o := NewOAuthStates()
 	now := time.Now()
 	o.now = func() time.Time { return now }
-	st := o.New("acc-1")
-	if id, ok := o.Consume(st); !ok || id != "acc-1" {
-		t.Fatalf("consume: %q %v", id, ok)
+	st, v1 := o.New("acc-1")
+	if len(st) < 32 || v1 == "" {
+		t.Fatalf("state/verifier too weak: %q %q", st, v1)
 	}
-	if _, ok := o.Consume(st); ok {
+	if st2, v2 := o.New("acc-1"); st2 == st || v2 == v1 {
+		t.Fatal("state and verifier must be random per call")
+	}
+	if id, v, ok := o.Consume(st); !ok || id != "acc-1" || v != v1 {
+		t.Fatalf("consume: %q %q %v", id, v, ok)
+	}
+	if _, _, ok := o.Consume(st); ok {
 		t.Fatal("state must be single use")
 	}
-	st2 := o.New("acc-2")
+	st3, _ := o.New("acc-2")
 	o.now = func() time.Time { return now.Add(11 * time.Minute) }
-	if _, ok := o.Consume(st2); ok {
+	if _, _, ok := o.Consume(st3); ok {
 		t.Fatal("expired state must fail")
 	}
-	if _, ok := o.Consume("unknown"); ok {
+	if _, _, ok := o.Consume("unknown"); ok {
 		t.Fatal("unknown state must fail")
 	}
 }
@@ -3372,16 +3378,20 @@ import (
 	"encoding/base64"
 	"sync"
 	"time"
+
+	"vaultory/internal/storage/gdrive"
 )
 
 const oauthStateTTL = 10 * time.Minute
 
 type oauthState struct {
 	accountID string
+	verifier  string // PKCE code verifier, dikirim kembali saat Exchange
 	expires   time.Time
 }
 
-// OAuthStates menyimpan state OAuth di memori: acak, sekali pakai, kedaluwarsa 10 menit.
+// OAuthStates menyimpan state OAuth di memori: acak (crypto/rand), sekali pakai, terikat ke satu akun,
+// kedaluwarsa 10 menit. Setiap state membawa PKCE verifier (gdrive.NewVerifier) yang dikembalikan Consume.
 type OAuthStates struct {
 	mu  sync.Mutex
 	m   map[string]oauthState
@@ -3390,9 +3400,12 @@ type OAuthStates struct {
 
 func NewOAuthStates() *OAuthStates { return &OAuthStates{m: map[string]oauthState{}, now: time.Now} }
 
-func (o *OAuthStates) New(accountID string) string {
+// New mengembalikan state acak dan PKCE verifier yang terikat padanya.
+func (o *OAuthStates) New(accountID string) (state, verifier string) {
 	b := make([]byte, 24)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic(err) // crypto/rand tidak pernah gagal pada platform yang didukung
+	}
 	st := base64.RawURLEncoding.EncodeToString(b)
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -3401,22 +3414,24 @@ func (o *OAuthStates) New(accountID string) string {
 			delete(o.m, k)
 		}
 	}
-	o.m[st] = oauthState{accountID: accountID, expires: o.now().Add(oauthStateTTL)}
-	return st
+	verifier = gdrive.NewVerifier()
+	o.m[st] = oauthState{accountID: accountID, verifier: verifier, expires: o.now().Add(oauthStateTTL)}
+	return st, verifier
 }
 
-func (o *OAuthStates) Consume(state string) (string, bool) {
+// Consume sekali pakai: state dihapus baik valid maupun kedaluwarsa.
+func (o *OAuthStates) Consume(state string) (accountID, verifier string, ok bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	v, ok := o.m[state]
-	if !ok {
-		return "", false
+	v, found := o.m[state]
+	if !found {
+		return "", "", false
 	}
 	delete(o.m, state)
 	if o.now().After(v.expires) {
-		return "", false
+		return "", "", false
 	}
-	return v.accountID, true
+	return v.accountID, v.verifier, true
 }
 ```
 
@@ -3574,20 +3589,23 @@ func (s *Service) gdriveAccount(ctx context.Context, id string) (Account, gdrive
 	return a, cfg, nil
 }
 
-// GDriveAuthURL membuat URL persetujuan Google dengan state sekali pakai yang terikat ke akun.
+// GDriveAuthURL membuat URL persetujuan Google dengan state sekali pakai yang terikat ke akun dan
+// PKCE (S256). redirectURL HARUS berasal dari konfigurasi server yang tetap (terdaftar di Google Cloud
+// Console), tidak pernah dari header Host/X-Forwarded-* request.
 func (s *Service) GDriveAuthURL(ctx context.Context, id, redirectURL string) (string, error) {
 	a, cfg, err := s.gdriveAccount(ctx, id)
 	if err != nil {
 		return "", err
 	}
 	oc := gdrive.OAuthConfig(cfg.ClientID, a.Secrets.ClientSecret, redirectURL)
-	return gdrive.AuthCodeURL(oc, s.oauth.New(id)), nil
+	state, verifier := s.oauth.New(id)
+	return gdrive.AuthCodeURL(oc, state, gdrive.PKCEOption(verifier)), nil
 }
 
 // GDriveCallback menukar code dengan refresh token dan menyimpannya (terenkripsi) pada akun terkait.
 // Mengembalikan id akun.
 func (s *Service) GDriveCallback(ctx context.Context, state, code, redirectURL string) (string, error) {
-	id, ok := s.oauth.Consume(state)
+	id, verifier, ok := s.oauth.Consume(state)
 	if !ok {
 		return "", ErrBadState
 	}
@@ -3596,15 +3614,14 @@ func (s *Service) GDriveCallback(ctx context.Context, state, code, redirectURL s
 		return "", err
 	}
 	oc := gdrive.OAuthConfig(cfg.ClientID, a.Secrets.ClientSecret, redirectURL)
-	tok, err := oc.Exchange(ctx, code)
+	// gdrive.Exchange memakai http.Client SafeDialer, mengirim PKCE verifier, menolak respons tanpa
+	// refresh token, dan mengembalikan error yang sudah disanitasi (tanpa client secret/token).
+	refresh, err := gdrive.Exchange(ctx, oc, code, verifier)
 	if err != nil {
 		return "", fmt.Errorf("token exchange failed: %w", err)
 	}
-	if tok.RefreshToken == "" {
-		return "", errors.New("Google did not return a refresh token; remove Vaultory from your Google account's third-party access and authorize again")
-	}
 	_, err = s.store.Update(ctx, id, Input{Name: a.Name, Provider: a.Provider, Config: a.Config,
-		Secrets: storage.Secrets{RefreshToken: tok.RefreshToken}})
+		Secrets: storage.Secrets{RefreshToken: refresh}})
 	return id, err
 }
 ```
@@ -3945,7 +3962,8 @@ func (h accountHandlers) sftpHostKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, map[string]any{"fingerprint": fp})
 }
 
-// redirectURL: public_url bila diset (reverse proxy), jika tidak dari host request.
+// redirectURL: SELALU dari konfigurasi server yang tetap (public_url atau alamat listen), tidak pernah
+// dari header Host/X-Forwarded-* request (mencegah pembajakan redirect/open redirect).
 func (h accountHandlers) redirectURL(r *http.Request) string {
 	base := strings.TrimRight(h.publicURL, "/")
 	if base == "" {
