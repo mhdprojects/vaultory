@@ -1,0 +1,157 @@
+package archive
+
+import (
+	"archive/zip"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func readZip(t *testing.T, path string) map[string]string {
+	t.Helper()
+	r, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	out := map[string]string{}
+	for _, f := range r.File {
+		rc, _ := f.Open()
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		out[f.Name] = string(b)
+	}
+	return out
+}
+
+func TestWriteStreamAndFile(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "note.txt")
+	os.WriteFile(src, []byte("file-content"), 0o644)
+	info, _ := os.Stat(src)
+
+	final := filepath.Join(dir, "out", "a.zip")
+	w, err := Create(final, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ew, err := w.NewEntry("db.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(ew, "SELECT 1;")
+	if ew.N() != 9 {
+		t.Fatalf("N = %d", ew.N())
+	}
+	if err := w.AddFile("1-docs/note.txt", src, info); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(final); err == nil {
+		t.Fatal("final file must not exist before Close")
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(final + ".partial"); err == nil {
+		t.Fatal("partial file must be gone after Close")
+	}
+	got := readZip(t, final)
+	if got["db.sql"] != "SELECT 1;" || got["1-docs/note.txt"] != "file-content" {
+		t.Fatalf("zip content wrong: %v", got)
+	}
+	if w.Files() != 2 || w.Bytes() != 9+12 {
+		t.Fatalf("counters files=%d bytes=%d", w.Files(), w.Bytes())
+	}
+}
+
+func TestLevelZeroUsesStore(t *testing.T) {
+	final := filepath.Join(t.TempDir(), "s.zip")
+	w, _ := Create(final, 0)
+	ew, _ := w.NewEntry("x")
+	io.WriteString(ew, strings.Repeat("a", 1000))
+	w.Close()
+	r, _ := zip.OpenReader(final)
+	defer r.Close()
+	if r.File[0].Method != zip.Store {
+		t.Fatalf("method = %d, want Store", r.File[0].Method)
+	}
+}
+
+func TestLevelValidation(t *testing.T) {
+	if _, err := Create(filepath.Join(t.TempDir(), "x.zip"), 10); err == nil {
+		t.Fatal("level 10 must be rejected")
+	}
+}
+
+func TestUnsafeNamesRejected(t *testing.T) {
+	w, _ := Create(filepath.Join(t.TempDir(), "x.zip"), 6)
+	defer w.Abort()
+	for _, bad := range []string{"", "../evil", "a/../../evil", "/abs", `a\b`, "C:/x", "a//b"} {
+		if _, err := w.NewEntry(bad); err == nil {
+			t.Errorf("name %q must be rejected", bad)
+		}
+	}
+	for _, good := range []string{"ok/name.txt", "dir/file:1.txt", "1-docs/a b.txt"} {
+		if _, err := w.NewEntry(good); err != nil {
+			t.Errorf("valid name %q rejected: %v", good, err)
+		}
+	}
+	if _, err := w.NewEntry(".."); !errors.Is(err, ErrUnsafeName) {
+		t.Errorf("want ErrUnsafeName, got %v", err)
+	}
+}
+
+func TestAbortRemovesPartial(t *testing.T) {
+	final := filepath.Join(t.TempDir(), "x.zip")
+	w, _ := Create(final, 6)
+	w.NewEntry("a")
+	w.Abort()
+	if _, err := os.Stat(final + ".partial"); err == nil {
+		t.Fatal("partial must be removed")
+	}
+	if _, err := os.Stat(final); err == nil {
+		t.Fatal("final must not exist")
+	}
+	w.Abort() // idempoten
+}
+
+func TestValidate(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.zip")
+	w, _ := Create(good, 6)
+	ew, _ := w.NewEntry("a.txt")
+	io.WriteString(ew, "x")
+	w.Close()
+	n, err := Validate(good)
+	if err != nil || n != 1 {
+		t.Fatalf("validate good: n=%d err=%v", n, err)
+	}
+
+	empty := filepath.Join(dir, "empty.zip")
+	w2, _ := Create(empty, 6)
+	w2.Close()
+	if _, err := Validate(empty); err == nil {
+		t.Error("empty zip must be invalid")
+	}
+
+	notzip := filepath.Join(dir, "no.zip")
+	os.WriteFile(notzip, []byte("not a zip"), 0o644)
+	if _, err := Validate(notzip); err == nil {
+		t.Error("garbage must be invalid")
+	}
+}
+
+func TestSHA256File(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "abc")
+	os.WriteFile(p, []byte("abc"), 0o644)
+	sum, size, err := SHA256File(p)
+	if err != nil || size != 3 {
+		t.Fatalf("size=%d err=%v", size, err)
+	}
+	if sum != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
+		t.Fatalf("sum = %s", sum)
+	}
+}
