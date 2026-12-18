@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -117,8 +118,10 @@ type Provider struct {
 	tokenURL    string
 	chunkSize   int
 
-	mu     sync.Mutex
-	svc    *drive.Service
+	mu  sync.Mutex
+	svc *drive.Service
+
+	fmu    sync.Mutex // menserialkan pembuatan folder dan melindungi rootID
 	rootID string
 }
 
@@ -133,6 +136,10 @@ func New(cfg Config, sec storage.Secrets) (*Provider, error) {
 	}
 	if strings.ContainsAny(cfg.FolderName, "/\\") {
 		return nil, errors.New("gdrive: folder_name must not contain slashes")
+	}
+	if cfg.FolderName == "." || cfg.FolderName == ".." || len(cfg.FolderName) > maxSegmentLen ||
+		strings.IndexFunc(cfg.FolderName, unicode.IsControl) >= 0 {
+		return nil, errors.New("gdrive: invalid folder_name")
 	}
 	return &Provider{cfg: cfg, sec: sec, chunkSize: defaultChunkSize}, nil
 }
@@ -267,7 +274,17 @@ func (p *Provider) findAll(ctx context.Context, svc *drive.Service, parentID, na
 	return p.children(ctx, svc, q)
 }
 
+// ensureFolder mencari folder name di parentID; bila create, membuatnya. Pembuatan diserialkan per
+// provider (fmu) agar Upload paralel tidak membuat folder ganda.
 func (p *Provider) ensureFolder(ctx context.Context, svc *drive.Service, parentID, name string, create bool) (string, error) {
+	p.fmu.Lock()
+	defer p.fmu.Unlock()
+	return p.ensureFolderLocked(ctx, svc, parentID, name, create)
+}
+
+// ensureFolderLocked: fmu harus dipegang pemanggil. Setelah membuat folder, hasil di-resolve ulang ke
+// folder tertua (proses lain bisa membuat nama yang sama); duplikat kosong yang baru kita buat dihapus.
+func (p *Provider) ensureFolderLocked(ctx context.Context, svc *drive.Service, parentID, name string, create bool) (string, error) {
 	fs, err := p.findAll(ctx, svc, parentID, name, true)
 	if err != nil {
 		return "", err
@@ -282,23 +299,39 @@ func (p *Provider) ensureFolder(ctx context.Context, svc *drive.Service, parentI
 	if err != nil {
 		return "", err
 	}
-	return made.Id, nil
+	fs, err = p.findAll(ctx, svc, parentID, name, true)
+	if err != nil || len(fs) == 0 || fs[0].Id == made.Id {
+		return made.Id, nil
+	}
+	oldest := fs[0].Id
+	cctx, cancel := cleanupCtx(ctx)
+	defer cancel()
+	if kids, err := p.children(cctx, svc, fmt.Sprintf("'%s' in parents and trashed = false", escape(made.Id))); err == nil && len(kids) == 0 {
+		_ = svc.Files.Delete(made.Id).Context(cctx).Do() // best effort
+	}
+	return oldest, nil
 }
 
+// root mengembalikan ID folder akar. ID yang di-cache divalidasi (ada dan tidak di tempat sampah);
+// bila hilang atau ter-trash, cache dibuang dan folder di-resolve/dibuat ulang.
 func (p *Provider) root(ctx context.Context, svc *drive.Service, create bool) (string, error) {
-	p.mu.Lock()
-	cached := p.rootID
-	p.mu.Unlock()
-	if cached != "" {
-		return cached, nil
+	p.fmu.Lock()
+	defer p.fmu.Unlock()
+	if p.rootID != "" {
+		f, err := svc.Files.Get(p.rootID).Fields("id,trashed").Context(ctx).Do()
+		if err == nil && !f.Trashed {
+			return p.rootID, nil
+		}
+		if err != nil && !isNotFound(err) {
+			return "", err
+		}
+		p.rootID = ""
 	}
-	id, err := p.ensureFolder(ctx, svc, "root", p.cfg.FolderName, create)
+	id, err := p.ensureFolderLocked(ctx, svc, "root", p.cfg.FolderName, create)
 	if err != nil {
 		return "", err
 	}
-	p.mu.Lock()
 	p.rootID = id
-	p.mu.Unlock()
 	return id, nil
 }
 
@@ -463,6 +496,8 @@ func (p *Provider) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
+// List mengembalikan objek di bawah prefix. Prefix bersifat berbasis direktori (bukan string prefix
+// per karakter): "a/b" berarti folder a/b, sehingga "a/b" tidak cocok dengan "a/bc/x".
 func (p *Provider) List(ctx context.Context, prefix string) ([]storage.Object, error) {
 	pre, err := storage.CleanPrefix(prefix)
 	if err != nil {

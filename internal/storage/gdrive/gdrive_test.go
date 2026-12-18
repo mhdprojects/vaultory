@@ -576,3 +576,162 @@ func TestCtxPropagation(t *testing.T) {
 	}
 	_ = fmt.Sprint()
 }
+
+func TestConcurrentUploadsCreateOneFolder(t *testing.T) {
+	f := newFakeDrive(t)
+	f.listDelay = 15 * time.Millisecond
+	p := f.provider(t)
+	ctx := ctxT(t)
+	const n = 8
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			errs <- p.Upload(ctx, fmt.Sprintf("newdir/sub/f%d.zip", i), strings.NewReader("data"), 4)
+		}(i)
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := rootID(t, f)
+	nd := f.byName(root, "newdir")
+	if len(nd) != 1 {
+		t.Fatalf("want exactly one newdir folder, got %d", len(nd))
+	}
+	sub := f.byName(nd[0].id, "sub")
+	if len(sub) != 1 {
+		t.Fatalf("want exactly one sub folder, got %d", len(sub))
+	}
+	objs, err := p.List(ctx, "newdir/")
+	if err != nil || len(objs) != n {
+		t.Fatalf("want %d files, got %d (%v)", n, len(objs), err)
+	}
+}
+
+// Dua proses (atau provider) bisa membuat folder ganda; yang terbuat belakangan harus dibuang
+// dan folder tertua yang dipakai.
+func TestEnsureFolderResolvesToOldestAfterCreate(t *testing.T) {
+	f := newFakeDrive(t)
+	p := f.provider(t)
+	ctx := ctxT(t)
+	if err := p.Test(ctx); err != nil {
+		t.Fatal(err)
+	}
+	root := rootID(t, f)
+	// Simulasikan pesaing: folder "d" dibuat tepat setelah pencarian kosong kita.
+	f.afterEmptyList = func() {
+		f.afterEmptyList = nil
+		f.add("d", root, folderMime, nil)
+	}
+	if err := p.Upload(ctx, "d/x.zip", strings.NewReader("x"), 1); err != nil {
+		t.Fatal(err)
+	}
+	ds := f.byName(root, "d")
+	if len(ds) != 1 {
+		t.Fatalf("duplicate folder must be removed, got %d", len(ds))
+	}
+	if got := f.byName(ds[0].id, "x.zip"); len(got) != 1 {
+		t.Fatalf("file must live in the oldest folder, got %d", len(got))
+	}
+}
+
+func TestRootDeletedIsRecreated(t *testing.T) {
+	f := newFakeDrive(t)
+	p := f.provider(t)
+	ctx := ctxT(t)
+	if err := p.Upload(ctx, "a.zip", strings.NewReader("1"), 1); err != nil {
+		t.Fatal(err)
+	}
+	old := rootID(t, f)
+	f.mu.Lock()
+	delete(f.files, old)
+	f.mu.Unlock()
+	if err := p.Upload(ctx, "b.zip", strings.NewReader("22"), 2); err != nil {
+		t.Fatalf("upload after root deletion: %v", err)
+	}
+	if rootID(t, f) == old {
+		t.Fatal("root must be recreated")
+	}
+	if _, err := p.Stat(ctx, "b.zip"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRootTrashedIsNotUsed(t *testing.T) {
+	f := newFakeDrive(t)
+	p := f.provider(t)
+	ctx := ctxT(t)
+	if err := p.Upload(ctx, "a.zip", strings.NewReader("1"), 1); err != nil {
+		t.Fatal(err)
+	}
+	old := rootID(t, f)
+	f.mu.Lock()
+	f.files[old].trashed = true
+	f.mu.Unlock()
+	if err := p.Test(ctx); err != nil {
+		t.Fatalf("Test must recover from trashed root: %v", err)
+	}
+	if err := p.Upload(ctx, "b.zip", strings.NewReader("22"), 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.byName(old, "b.zip"); len(got) != 0 {
+		t.Fatal("must never write into a trashed root")
+	}
+	if _, err := p.Stat(ctx, "b.zip"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Stat(ctx, "a.zip"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("old content lives in the trashed folder, got %v", err)
+	}
+}
+
+func TestRootTrashedReadOnlyIsNotFound(t *testing.T) {
+	f := newFakeDrive(t)
+	p := f.provider(t)
+	ctx := ctxT(t)
+	if err := p.Upload(ctx, "a.zip", strings.NewReader("1"), 1); err != nil {
+		t.Fatal(err)
+	}
+	rid := rootID(t, f)
+	f.mu.Lock()
+	f.files[rid].trashed = true
+	f.mu.Unlock()
+	if _, err := p.Stat(ctx, "a.zip"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("got %v", err)
+	}
+	if objs, err := p.List(ctx, ""); err != nil || len(objs) != 0 {
+		t.Fatalf("list = %v, %v", objs, err)
+	}
+}
+
+func TestFolderNameValidation(t *testing.T) {
+	sec := storage.Secrets{ClientSecret: "cs"}
+	for _, n := range []string{".", "..", "a\x00b", "a\nb", "a\x7fb", strings.Repeat("x", 256)} {
+		if _, err := New(Config{ClientID: "cid", FolderName: n}, sec); err == nil {
+			t.Errorf("folder_name %q must be rejected", n)
+		}
+	}
+	for _, n := range []string{"Vaultory", "My Backups", "..x", strings.Repeat("x", 255)} {
+		if _, err := New(Config{ClientID: "cid", FolderName: n}, sec); err != nil {
+			t.Errorf("folder_name %q must be accepted: %v", n, err)
+		}
+	}
+}
+
+func TestUploadEmptyFile(t *testing.T) {
+	f := newFakeDrive(t)
+	p := f.provider(t)
+	ctx := ctxT(t)
+	if err := p.Upload(ctx, "dir/empty.bin", strings.NewReader(""), 0); err != nil {
+		t.Fatal(err)
+	}
+	o, err := p.Stat(ctx, "dir/empty.bin")
+	if err != nil || o.Size != 0 {
+		t.Fatalf("stat = %+v, %v", o, err)
+	}
+	objs, err := p.List(ctx, "")
+	if err != nil || len(objs) != 1 || objs[0].Key != "dir/empty.bin" {
+		t.Fatalf("list = %+v, %v", objs, err)
+	}
+}

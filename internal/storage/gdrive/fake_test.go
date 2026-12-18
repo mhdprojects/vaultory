@@ -25,6 +25,7 @@ type fakeFile struct {
 	data                   []byte
 	seq                    int
 	mod                    time.Time
+	trashed                bool
 }
 
 type session struct {
@@ -49,14 +50,16 @@ type fakeDrive struct {
 	tokenHit int
 	tokens   []url.Values
 
-	pageCap       int   // jumlah maksimum item per halaman (0 = 200)
-	sizeDelta     int64 // ditambahkan ke size yang dilaporkan saat create (simulasi korupsi)
-	failPatch     bool  // rename (PATCH) dijawab 500
-	failPatchName string
-	onChunk       func(n int)
-	chunks        int
-	refreshOK     string // refresh token yang diterima
-	createdNames  []string
+	pageCap        int   // jumlah maksimum item per halaman (0 = 200)
+	sizeDelta      int64 // ditambahkan ke size yang dilaporkan saat create (simulasi korupsi)
+	failPatch      bool  // rename (PATCH) dijawab 500
+	failPatchName  string
+	onChunk        func(n int)
+	chunks         int
+	refreshOK      string // refresh token yang diterima
+	createdNames   []string
+	afterEmptyList func()        // dipanggil (di bawah f.mu) setelah list folder yang hasilnya kosong
+	listDelay      time.Duration // jeda di list, melebarkan jendela find-then-create
 }
 
 func newFakeDrive(t *testing.T) *fakeDrive {
@@ -127,7 +130,7 @@ func (f *fakeDrive) json(w http.ResponseWriter, code int, v any) {
 }
 
 func (f *fakeDrive) fileJSON(x *fakeFile, extra int64) map[string]any {
-	m := map[string]any{"id": x.id, "name": x.name, "mimeType": x.mime, "modifiedTime": x.mod.Format(time.RFC3339)}
+	m := map[string]any{"id": x.id, "name": x.name, "mimeType": x.mime, "modifiedTime": x.mod.Format(time.RFC3339), "trashed": x.trashed}
 	if x.mime != folderMime {
 		m["size"] = strconv.FormatInt(int64(len(x.data))+extra, 10)
 	}
@@ -191,10 +194,23 @@ func (f *fakeDrive) serveAPI(w http.ResponseWriter, r *http.Request) {
 			Parents []string `json:"parents"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&m)
+		if par := firstOr(m.Parents); par != "root" {
+			if _, ok := f.files[par]; !ok {
+				f.json(w, 404, map[string]any{"error": map[string]any{"code": 404, "message": "parent not found"}})
+				return
+			}
+		}
 		x := f.add(m.Name, firstOr(m.Parents), m.Mime, nil)
 		f.json(w, 200, f.fileJSON(x, 0))
 	case (r.Method == http.MethodPut || r.Method == http.MethodPost) && strings.HasPrefix(p, "/upload/session/"):
 		f.resumableChunk(w, r, strings.TrimPrefix(p, "/upload/session/"))
+	case r.Method == http.MethodGet && strings.HasPrefix(p, "/drive/v3/files/"):
+		x, ok := f.files[strings.TrimPrefix(p, "/drive/v3/files/")]
+		if !ok {
+			f.json(w, 404, map[string]any{"error": map[string]any{"code": 404, "message": "not found"}})
+			return
+		}
+		f.json(w, 200, f.fileJSON(x, 0))
 	case r.Method == http.MethodPatch && strings.HasPrefix(p, "/drive/v3/files/"):
 		id := strings.TrimPrefix(p, "/drive/v3/files/")
 		x, ok := f.files[id]
@@ -203,9 +219,15 @@ func (f *fakeDrive) serveAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var m struct {
-			Name string `json:"name"`
+			Name    string `json:"name"`
+			Trashed *bool  `json:"trashed"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&m)
+		if m.Trashed != nil {
+			x.trashed = *m.Trashed
+			f.json(w, 200, f.fileJSON(x, 0))
+			return
+		}
 		if f.failPatch && (f.failPatchName == "" || m.Name == f.failPatchName) {
 			f.failPatch = false // gagal sekali saja, agar pemulihan bisa berhasil
 			f.json(w, 500, map[string]any{"error": map[string]any{"code": 500, "message": "boom"}})
@@ -261,13 +283,19 @@ func (f *fakeDrive) list(w http.ResponseWriter, r *http.Request) {
 		f.json(w, 400, map[string]any{"error": map[string]any{"code": 400, "message": "bad q"}})
 		return
 	}
+	if f.listDelay > 0 {
+		time.Sleep(f.listDelay)
+	}
 	var all []*fakeFile
 	for _, x := range f.files {
-		if match(x) {
+		if !x.trashed && match(x) {
 			all = append(all, x)
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].seq < all[j].seq })
+	if len(all) == 0 && f.afterEmptyList != nil {
+		f.afterEmptyList()
+	}
 	pc := f.pageCap
 	if pc == 0 {
 		pc = 200
