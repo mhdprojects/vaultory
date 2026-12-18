@@ -33,7 +33,7 @@ type Account struct {
 	Name            string
 	Provider        Provider
 	Config          json.RawMessage
-	Secrets         storage.Secrets
+	Secrets         storage.Secrets `json:"-"` // never serialize plaintext secrets
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 	LastTestAt      *time.Time
