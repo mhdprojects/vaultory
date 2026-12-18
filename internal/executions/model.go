@@ -17,6 +17,7 @@ var (
 	ErrInvalidInput      = errors.New("executions: invalid input")
 	ErrArtifactExists    = errors.New("executions: execution already has an artifact")
 	ErrDestinationExists = errors.New("executions: destination already exists for this execution and account")
+	ErrNotCancellable    = errors.New("executions: execution is not queued or running")
 )
 
 type Execution struct {

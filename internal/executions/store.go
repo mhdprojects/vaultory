@@ -464,3 +464,22 @@ func (s *Store) LastQueuedAt(ctx context.Context, jobID string) (*time.Time, err
 	}
 	return parseNullTime(v), nil
 }
+
+// InterruptedSince mengembalikan id eksekusi interrupted yang selesai pada/setelah since (untuk recovery).
+func (s *Store) InterruptedSince(ctx context.Context, since time.Time) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id FROM backup_executions WHERE status = 'interrupted' AND finished_at >= ? ORDER BY finished_at`, ts(since))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}

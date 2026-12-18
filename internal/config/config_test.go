@@ -132,3 +132,11 @@ func TestPublicURLValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestTempDir(t *testing.T) {
+	c := Default()
+	c.DataDir = filepath.Join("x", "data")
+	if got, want := c.TempDir(), filepath.Join("x", "data", "tmp"); got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}

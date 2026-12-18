@@ -118,6 +118,7 @@ func (c *Config) validate() error {
 
 func (c *Config) DBPath() string     { return filepath.Join(c.DataDir, "vaultory.db") }
 func (c *Config) StagingDir() string { return filepath.Join(c.DataDir, "staging") }
+func (c *Config) TempDir() string    { return filepath.Join(c.DataDir, "tmp") }
 
 // IsLoopback true bila listen hanya menjangkau mesin lokal.
 func (c *Config) IsLoopback() bool {
