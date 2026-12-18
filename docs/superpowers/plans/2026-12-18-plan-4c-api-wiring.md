@@ -378,12 +378,43 @@ func TestConnectionCRUDNeverLeaksPassword(t *testing.T) {
 	}
 }
 
-func TestConnectionValidationReturns400(t *testing.T) {
+func TestConnectionValidationReturns422(t *testing.T) {
 	e := newFullEnv(t)
 	c := e.login(t)
 	r := e.do(t, "POST", "/api/v1/connections", `{"name":"x","db_type":"oracle","host":"h","username":"u","password":"p","database_name":"d"}`, true, c)
-	if r.Code != 400 || !strings.Contains(r.Body, "validation") {
+	if r.Code != 422 || !strings.Contains(r.Body, "validation") || strings.Contains(r.Body, "connections:") {
 		t.Fatalf("%d %s", r.Code, r.Body)
+	}
+	// test koneksi (belum disimpan) memakai validasi yang sama
+	r = e.do(t, "POST", "/api/v1/connections/test", `{"name":"x","db_type":"postgres","host":"-x","username":"u","password":"p","database_name":"d"}`, true, c)
+	if r.Code != 422 {
+		t.Fatalf("test input validation: %d %s", r.Code, r.Body)
+	}
+}
+
+func TestConnectionUnreadablePasswordIsRepairable(t *testing.T) {
+	e := newFullEnv(t)
+	c := e.login(t)
+	r := e.do(t, "POST", "/api/v1/connections", pgBody, true, c)
+	var created struct{ Data struct{ ID string } }
+	json.Unmarshal([]byte(r.Body), &created)
+	// simulasikan password_enc korup (mis. kunci enkripsi salah); sesuaikan nama field harness bila berbeda
+	if _, err := e.db.Exec(`UPDATE database_connections SET password_enc='v1:garbage'`); err != nil {
+		t.Fatal(err)
+	}
+	// tampilan memakai GetTolerant: tetap bisa dilihat, dengan flag password_unreadable
+	r = e.do(t, "GET", "/api/v1/connections/"+created.Data.ID, "", false, c)
+	if r.Code != 200 || !strings.Contains(r.Body, `"password_unreadable":true`) {
+		t.Fatalf("get: %d %s", r.Code, r.Body)
+	}
+	// check-now butuh dekripsi -> 409 secrets_unreadable
+	r = e.do(t, "POST", "/api/v1/connections/"+created.Data.ID+"/health-check", "", true, c)
+	if r.Code != 409 || !strings.Contains(r.Body, "secrets_unreadable") {
+		t.Fatalf("check now: %d %s", r.Code, r.Body)
+	}
+	// riwayat health tetap terbaca
+	if r := e.do(t, "GET", "/api/v1/connections/"+created.Data.ID+"/health", "", false, c); r.Code != 200 {
+		t.Fatalf("history: %d %s", r.Code, r.Body)
 	}
 }
 
@@ -434,16 +465,24 @@ import (
 
 // mapStoreError menerjemahkan error domain ke respons HTTP. Error tak dikenal → 500 tanpa membocorkan detail.
 func mapStoreError(w http.ResponseWriter, r *http.Request, err error) {
-	var cv *connections.ValidationError
 	var jv *jobs.ValidationError
 	var inUse *connections.InUseError
 	switch {
-	case errors.As(err, &cv):
-		writeError(w, r, http.StatusBadRequest, "validation", cv.Msg)
+	case errors.Is(err, connections.ErrInvalid): // termasuk *connections.ValidationError
+		// 422 konsisten dengan API akun (Plan 3); pesan bersih lewat UserMessage (tanpa prefix paket).
+		writeError(w, r, http.StatusUnprocessableEntity, "validation", connections.UserMessage(err))
 	case errors.As(err, &jv):
-		writeError(w, r, http.StatusBadRequest, "validation", jv.Msg)
+		writeError(w, r, http.StatusUnprocessableEntity, "validation", jv.Msg)
+	case errors.Is(err, connections.ErrSecretsUnreadable):
+		// password tersimpan tak bisa didekripsi (kunci salah / data korup); perbaiki dengan PUT berisi password baru
+		writeError(w, r, http.StatusConflict, "secrets_unreadable", connections.UserMessage(err))
 	case errors.As(err, &inUse):
-		writeErrorDetails(w, r, http.StatusConflict, "in_use", inUse.Error(), map[string]any{"jobs": inUse.Jobs})
+		// InUseError tanpa job (diblokir FK lain) harus tampil sebagai [] bukan null
+		jobNames := inUse.Jobs
+		if jobNames == nil {
+			jobNames = []string{}
+		}
+		writeErrorDetails(w, r, http.StatusConflict, "in_use", connections.UserMessage(err), map[string]any{"jobs": jobNames})
 	case errors.Is(err, connections.ErrNotFound), errors.Is(err, jobs.ErrNotFound), errors.Is(err, executions.ErrNotFound):
 		writeError(w, r, http.StatusNotFound, "not_found", "resource not found")
 	case errors.Is(err, connections.ErrNameTaken), errors.Is(err, jobs.ErrNameTaken):
@@ -483,6 +522,9 @@ type connectionHandlers struct {
 	health *health.Service
 }
 
+// connectionView menyertakan connections.Public (termasuk password_set dan password_unreadable;
+// password_unreadable true = password tersimpan tak bisa didekripsi, UI harus meminta input ulang
+// lewat PUT). Password tidak pernah diserialisasi.
 type connectionView struct {
 	connections.Public
 	Health *health.Record `json:"health"`
@@ -512,7 +554,8 @@ func (h connectionHandlers) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h connectionHandlers) get(w http.ResponseWriter, r *http.Request) {
-	c, err := h.conns.Get(r.Context(), chi.URLParam(r, "id"))
+	// GetTolerant: hanya data tampilan yang dibutuhkan, sehingga koneksi dengan password rusak tetap bisa dilihat/diedit.
+	c, err := h.conns.GetTolerant(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		mapStoreError(w, r, err)
 		return
@@ -578,6 +621,7 @@ func (h connectionHandlers) testInput(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h connectionHandlers) checkNow(w http.ResponseWriter, r *http.Request) {
+	// Get ketat: butuh password terdekripsi; bila tak terbaca -> mapStoreError memberi 409 secrets_unreadable.
 	c, err := h.conns.Get(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		mapStoreError(w, r, err)
@@ -588,7 +632,8 @@ func (h connectionHandlers) checkNow(w http.ResponseWriter, r *http.Request) {
 
 func (h connectionHandlers) history(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if _, err := h.conns.Get(r.Context(), id); err != nil {
+	// GetTolerant: hanya memastikan koneksi ada (404 bila tidak); riwayat tak butuh password.
+	if _, err := h.conns.GetTolerant(r.Context(), id); err != nil {
 		mapStoreError(w, r, err)
 		return
 	}
