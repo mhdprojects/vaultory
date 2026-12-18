@@ -1060,7 +1060,9 @@ func TestRetryUploadRequeuesAndWakes(t *testing.T) {
 	if r := e.do(t, "POST", "/api/v1/executions/"+x.ID+"/retry-upload", "", true, c); r.Code != 409 || !strings.Contains(r.Body, "no_artifact") {
 		t.Fatalf("without artifact: %d %s", r.Code, r.Body)
 	}
-	e.execs.SaveArtifact(ctx, executionsArtifact(x.ID))
+	if _, err := e.execs.SaveArtifact(ctx, executionsArtifact(x.ID)); err != nil {
+		t.Fatal(err)
+	}
 	if r := e.do(t, "POST", "/api/v1/executions/"+x.ID+"/retry-upload", "", true, c); r.Code != 202 {
 		t.Fatalf("retry: %d %s", r.Code, r.Body)
 	}
@@ -1123,7 +1125,7 @@ func TestEventsRequireAuth(t *testing.T) {
 	}
 }
 ```
-Helper pendukung di harness: `executionsArtifact(id)` mengembalikan `executions.Artifact{ExecutionID: id, FileName: "x.zip", SizeBytes: 1, SHA256: "h", StagingPath: "/p"}`; `fakePool.known map[string]bool` (Cancel sukses hanya bila id ada di `known`); `testEnv` memiliki `srv`, `execs`, `hub`, `pool`; `cookieHeader(c)` merangkai header Cookie dari nilai `c` yang dikembalikan `login`.
+Helper pendukung di harness: `executionsArtifact(id)` mengembalikan `executions.Artifact{ExecutionID: id, FileName: "x.zip", SizeBytes: 1, SHA256: strings.Repeat("a", 64), StagingPath: "/p"}`; `fakePool.known map[string]bool` (Cancel sukses hanya bila id ada di `known`); `testEnv` memiliki `srv`, `execs`, `hub`, `pool`; `cookieHeader(c)` merangkai header Cookie dari nilai `c` yang dikembalikan `login`.
 
 - [ ] **Step 2: Jalankan, pastikan gagal**
 

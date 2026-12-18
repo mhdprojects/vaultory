@@ -402,6 +402,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -427,6 +429,15 @@ import (
 
 // ---- fakes ----
 
+// testSHA: SHA-256 hex valid (64 karakter) untuk fixture SaveArtifact langsung.
+var testSHA = strings.Repeat("a", 64)
+
+// zipSHA: SHA-256 hex dari isi yang ditulis fakeBuilder untuk job bernama name.
+func zipSHA(name string) string {
+	sum := sha256.Sum256([]byte("ZIPDATA:" + name))
+	return hex.EncodeToString(sum[:])
+}
+
 type fakeBuilder struct {
 	mu      sync.Mutex
 	staging string
@@ -447,7 +458,7 @@ func (f *fakeBuilder) make(execID, name string) (pipeline.Result, error) {
 	if err := os.WriteFile(path, content, 0o644); err != nil {
 		return pipeline.Result{}, err
 	}
-	return pipeline.Result{Path: path, FileName: file, Size: int64(len(content)), SHA256: "sha", Entries: 1, FilesCount: 2, Bytes: 10}, nil
+	return pipeline.Result{Path: path, FileName: file, Size: int64(len(content)), SHA256: zipSHA(name), Entries: 1, FilesCount: 2, Bytes: 10}, nil
 }
 
 func (f *fakeBuilder) maybeFail() error {
@@ -685,7 +696,7 @@ func TestFilesJobBuildsArtifactAndCreatesDestinations(t *testing.T) {
 	e.r.Run(context.Background(), x)
 
 	art, err := e.exec.ArtifactFor(context.Background(), x.ID)
-	if err != nil || art == nil || art.SHA256 != "sha" || art.FileName != "docs-backup-20260102-030405.zip" {
+	if err != nil || art == nil || art.SHA256 != zipSHA("Docs Backup") || art.FileName != "docs-backup-20260102-030405.zip" {
 		t.Fatalf("artifact = %+v err=%v", art, err)
 	}
 	dests, _ := e.exec.Destinations(context.Background(), x.ID)
@@ -1926,7 +1937,9 @@ func TestRecoverRequeuesInterruptedWithStagedArtifactOnly(t *testing.T) {
 	// A: running dengan artifact + destinasi pending → harus di-requeue
 	a, _ := store.Enqueue(ctx, "j1", domain.TriggerManual, true)
 	store.Claim(ctx)
-	store.SaveArtifact(ctx, executions.Artifact{ExecutionID: a.ID, FileName: "a.zip", SizeBytes: 1, SHA256: "h", StagingPath: "/stage/a.zip"})
+	if _, err := store.SaveArtifact(ctx, executions.Artifact{ExecutionID: a.ID, FileName: "a.zip", SizeBytes: 1, SHA256: testSHA, StagingPath: "/stage/a.zip"}); err != nil {
+		t.Fatal(err)
+	}
 	store.CreateDestinations(ctx, a.ID, []executions.DestSpec{{AccountID: "a1", ObjectKey: "k"}})
 
 	// B: running tanpa artifact (mati saat dump) → tetap interrupted, tidak dijalankan ulang
@@ -1953,7 +1966,9 @@ func TestRecoverPicksUpRecentlyInterruptedFromGracefulShutdown(t *testing.T) {
 	ctx := context.Background()
 	a, _ := store.Enqueue(ctx, "j1", domain.TriggerManual, true)
 	store.Claim(ctx)
-	store.SaveArtifact(ctx, executions.Artifact{ExecutionID: a.ID, FileName: "a.zip", SizeBytes: 1, SHA256: "h", StagingPath: "/stage/a.zip"})
+	if _, err := store.SaveArtifact(ctx, executions.Artifact{ExecutionID: a.ID, FileName: "a.zip", SizeBytes: 1, SHA256: testSHA, StagingPath: "/stage/a.zip"}); err != nil {
+		t.Fatal(err)
+	}
 	store.Finish(ctx, a.ID, domain.StatusInterrupted, "shutdown", 0, 0) // shutdown yang rapi
 
 	n, err := Recover(ctx, store, time.Now(), quietLog())
@@ -1994,7 +2009,9 @@ func TestPurgeStagingRemovesOnlyOldFinishedArtifacts(t *testing.T) {
 		dir = filepath.Join(staging, e.ID)
 		os.MkdirAll(dir, 0o755)
 		os.WriteFile(filepath.Join(dir, "x.zip"), []byte("z"), 0o644)
-		store.SaveArtifact(ctx, executions.Artifact{ExecutionID: e.ID, FileName: "x.zip", SizeBytes: 1, SHA256: "h", StagingPath: filepath.Join(dir, "x.zip")})
+		if _, err := store.SaveArtifact(ctx, executions.Artifact{ExecutionID: e.ID, FileName: "x.zip", SizeBytes: 1, SHA256: testSHA, StagingPath: filepath.Join(dir, "x.zip")}); err != nil {
+			t.Fatal(err)
+		}
 		if finish {
 			store.Finish(ctx, e.ID, domain.StatusFailed, "x", 0, 0)
 		}
@@ -2031,7 +2048,9 @@ func TestPurgeStagingNeverDeletesOutsideStagingDir(t *testing.T) {
 	store.SetClock(func() time.Time { return now.Add(-30 * 24 * time.Hour) })
 	e, _ := store.Enqueue(ctx, "j1", domain.TriggerManual, true)
 	store.Claim(ctx)
-	store.SaveArtifact(ctx, executions.Artifact{ExecutionID: e.ID, FileName: "x.zip", SizeBytes: 1, SHA256: "h", StagingPath: filepath.Join(outside, "x.zip")})
+	if _, err := store.SaveArtifact(ctx, executions.Artifact{ExecutionID: e.ID, FileName: "x.zip", SizeBytes: 1, SHA256: testSHA, StagingPath: filepath.Join(outside, "x.zip")}); err != nil {
+		t.Fatal(err)
+	}
 	store.Finish(ctx, e.ID, domain.StatusFailed, "x", 0, 0)
 
 	if _, err := PurgeStaging(ctx, store, staging, time.Hour, now); err != nil {
