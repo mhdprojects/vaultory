@@ -2,6 +2,7 @@ package archive
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -236,5 +237,55 @@ func TestSHA256File(t *testing.T) {
 	}
 	if sum != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" {
 		t.Fatalf("sum = %s", sum)
+	}
+}
+
+func TestAddFileOpenFailureIsTypedAndLeavesWriterUsable(t *testing.T) {
+	dir := t.TempDir()
+	present := filepath.Join(dir, "ok.txt")
+	os.WriteFile(present, []byte("ok"), 0o644)
+	info, _ := os.Stat(present)
+	missing := filepath.Join(dir, "gone.txt")
+
+	w, err := Create(filepath.Join(dir, "out.zip"), 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = w.AddFile("gone.txt", missing, info)
+	if !errors.Is(err, ErrSourceOpen) {
+		t.Fatalf("want ErrSourceOpen, got %v", err)
+	}
+	if w.Files() != 0 {
+		t.Fatalf("failed open must not count as a file, got %d", w.Files())
+	}
+	if err := w.AddFile("ok.txt", present, info); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := readZip(t, filepath.Join(dir, "out.zip")); len(got) != 1 || got["ok.txt"] != "ok" {
+		t.Fatalf("zip = %v", got)
+	}
+}
+
+func TestAddFileContextCancelStopsCopy(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "big.bin")
+	os.WriteFile(src, make([]byte, 1<<20), 0o644)
+	info, _ := os.Stat(src)
+	w, err := Create(filepath.Join(dir, "out.zip"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Abort()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = w.AddFileContext(ctx, "big.bin", src, info)
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrSourceOpen) {
+		t.Fatalf("want plain context.Canceled, got %v", err)
+	}
+	if w.Bytes() != 0 {
+		t.Fatalf("no bytes should be copied after cancel, got %d", w.Bytes())
 	}
 }

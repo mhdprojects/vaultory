@@ -4,6 +4,7 @@ package archive
 import (
 	"archive/zip"
 	"compress/flate"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -107,8 +108,29 @@ func (w *Writer) NewEntry(name string) (*EntryWriter, error) {
 	return &EntryWriter{parent: w, w: zw}, nil
 }
 
+// ErrSourceOpen dikembalikan bila file sumber tidak bisa dibuka (izin, terkunci, hilang).
+// Belum ada entry yang dibuat saat error ini muncul, sehingga Writer tetap bisa dipakai.
+var ErrSourceOpen = errors.New("cannot open source file")
+
 // AddFile menyalin file dari disk (streaming) dengan mode dan mtime aslinya.
 func (w *Writer) AddFile(name, srcPath string, info fs.FileInfo) error {
+	return w.AddFileContext(context.Background(), name, srcPath, info)
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+// AddFileContext seperti AddFile, tetapi penyalinan berhenti saat ctx dibatalkan.
+func (w *Writer) AddFileContext(ctx context.Context, name, srcPath string, info fs.FileInfo) error {
 	if err := validateName(name); err != nil {
 		return err
 	}
@@ -121,9 +143,12 @@ func (w *Writer) AddFile(name, srcPath string, info fs.FileInfo) error {
 	}
 	hdr.Name = name
 	hdr.Method = w.method
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	src, err := os.Open(srcPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrSourceOpen, err)
 	}
 	defer src.Close()
 	zw, err := w.zw.CreateHeader(hdr)
@@ -131,7 +156,7 @@ func (w *Writer) AddFile(name, srcPath string, info fs.FileInfo) error {
 		return err
 	}
 	w.files++
-	n, err := io.Copy(zw, src)
+	n, err := io.Copy(zw, ctxReader{ctx, src})
 	w.bytes += n
 	return err
 }

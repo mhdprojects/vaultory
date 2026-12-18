@@ -59,6 +59,8 @@ type Builder struct {
 	Now        func() time.Time                                   // default time.Now
 	OnStage    func(stage domain.Stage)                           // opsional
 	Log        func(level string, stage domain.Stage, msg string) // opsional
+
+	afterWalk func() // hook test: dipanggil setelah semua sumber selesai diproses
 }
 
 func NewBuilder(deps Deps, stagingDir, tempDir string) *Builder {
@@ -91,9 +93,17 @@ func ArtifactFileName(jobName string, t time.Time) string {
 	return Slug(jobName) + "-" + t.UTC().Format("20060102-150405") + ".zip"
 }
 
+// validateExecutionID memastikan id aman dipakai sebagai satu komponen path.
+func validateExecutionID(id string) error {
+	if id == "" || id == "." || id == ".." || filepath.Base(id) != id || strings.ContainsAny(id, `/\:`) {
+		return fmt.Errorf("invalid execution id %q", id)
+	}
+	return nil
+}
+
 func (b *Builder) newWriter(execID, jobName string, level int) (*archive.Writer, string, error) {
-	if execID == "" {
-		return nil, "", errors.New("execution id is required")
+	if err := validateExecutionID(execID); err != nil {
+		return nil, "", err
 	}
 	final := filepath.Join(b.stagingDir, execID, ArtifactFileName(jobName, b.Now()))
 	w, err := archive.Create(final, level)
@@ -102,6 +112,9 @@ func (b *Builder) newWriter(execID, jobName string, level int) (*archive.Writer,
 
 // Database melakukan dump (streaming) ke dalam satu entry ZIP.
 func (b *Builder) Database(ctx context.Context, job DBJob) (Result, error) {
+	if err := validateExecutionID(job.ExecutionID); err != nil {
+		return Result{}, err
+	}
 	b.stage(domain.StageDumping)
 	b.log("info", domain.StageDumping, fmt.Sprintf("starting %s dump of database %q", job.Target.Type, job.Target.Database))
 
@@ -125,6 +138,7 @@ func (b *Builder) Database(ctx context.Context, job DBJob) (Result, error) {
 		return Result{}, err
 	}
 	res, err := b.deps.Run(ctx, plan.Spec, ew)
+	plan.Cleanup() // kredensial tidak lagi dibutuhkan; defer di atas tetap sebagai jaring pengaman
 	if err != nil {
 		w.Abort()
 		return Result{}, err
@@ -149,6 +163,9 @@ func safeRootName(root string) string {
 
 // Files memasukkan semua sumber ke ZIP dengan prefix "<n>-<nama-folder>/".
 func (b *Builder) Files(ctx context.Context, job FilesJob) (Result, error) {
+	if err := validateExecutionID(job.ExecutionID); err != nil {
+		return Result{}, err
+	}
 	b.stage(domain.StageArchiving)
 	w, final, err := b.newWriter(job.ExecutionID, job.Name, job.ZipLevel)
 	if err != nil {
@@ -162,9 +179,13 @@ func (b *Builder) Files(ctx context.Context, job FilesJob) (Result, error) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			err := w.AddFile(prefix+"/"+e.Rel, e.Abs, e.Info)
+			err := w.AddFileContext(ctx, prefix+"/"+e.Rel, e.Abs, e.Info)
 			if errors.Is(err, archive.ErrUnsafeName) {
 				b.log("warn", domain.StageArchiving, fmt.Sprintf("skipped %s: file name cannot be stored safely in a zip", e.Abs))
+				return nil
+			}
+			if errors.Is(err, archive.ErrSourceOpen) && !job.Config.FailOnReadError {
+				b.log("warn", domain.StageArchiving, fmt.Sprintf("skipped %s: %v", e.Abs, err))
 				return nil
 			}
 			return err
@@ -176,6 +197,13 @@ func (b *Builder) Files(ctx context.Context, job FilesJob) (Result, error) {
 			w.Abort()
 			return Result{}, err
 		}
+	}
+	if b.afterWalk != nil {
+		b.afterWalk()
+	}
+	if err := ctx.Err(); err != nil {
+		w.Abort()
+		return Result{}, err
 	}
 	if w.Files() == 0 {
 		w.Abort()
