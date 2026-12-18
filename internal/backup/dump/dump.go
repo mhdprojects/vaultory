@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"vaultory/internal/backup/process"
 	"vaultory/internal/domain"
@@ -39,7 +40,9 @@ func validate(t *domain.DBTarget) error {
 	if !t.Type.Valid() {
 		return fmt.Errorf("unsupported database type %q", t.Type)
 	}
-	for name, v := range map[string]string{"host": t.Host, "user": t.User, "database": t.Database} {
+	fields := []struct{ name, value string }{{"host", t.Host}, {"user", t.User}, {"database", t.Database}}
+	for _, f := range fields {
+		name, v := f.name, f.value
 		if v == "" {
 			return fmt.Errorf("%s is required", name)
 		}
@@ -48,6 +51,14 @@ func validate(t *domain.DBTarget) error {
 		}
 		if strings.ContainsAny(v, "\x00\r\n") {
 			return fmt.Errorf("%s contains invalid characters", name)
+		}
+	}
+	if t.Type == domain.Postgres {
+		// libpq memperlakukan nilai -d sebagai connection string penuh bila mengandung '=' atau berawalan URI.
+		db := strings.ToLower(t.Database)
+		if strings.Contains(db, "=") || strings.IndexFunc(db, unicode.IsSpace) >= 0 ||
+			strings.HasPrefix(db, "postgres:") || strings.HasPrefix(db, "postgresql:") {
+			return errors.New("database must not look like a connection string (no '=', whitespace, or postgres: URI prefix)")
 		}
 	}
 	if strings.ContainsAny(t.Password, "\x00\r\n") {
@@ -135,7 +146,11 @@ func buildMySQL(t domain.DBTarget, toolPath, tmpDir string, mariadb bool) (Plan,
 		"--user=" + t.User,
 	}
 	args = append(args, tlsArgs(t.TLSMode, mariadb)...)
-	args = append(args, "--single-transaction", "--routines", "--triggers", "--events", t.Database)
+	args = append(args, "--single-transaction", "--routines", "--triggers", "--events")
+	if !mariadb {
+		args = append(args, "--no-tablespaces") // MySQL 8: tanpa hak PROCESS; mariadb-dump menolak opsi ini
+	}
+	args = append(args, t.Database)
 	return Plan{
 		Spec:      process.Spec{Path: toolPath, Args: args, Redact: []string{t.Password}},
 		EntryName: t.Database + ".sql",

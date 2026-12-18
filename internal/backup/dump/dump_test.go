@@ -106,7 +106,7 @@ func TestMySQLPlan(t *testing.T) {
 		t.Fatalf("defaults-extra-file must be first arg: %v", args)
 	}
 	for _, must := range []string{"--host=db.local", "--port=3306", "--user=backup", "--ssl-mode=DISABLED",
-		"--single-transaction", "--routines", "--triggers", "--events"} {
+		"--single-transaction", "--routines", "--triggers", "--events", "--no-tablespaces"} {
 		if !contains(args, must) {
 			t.Errorf("missing arg %s in %v", must, args)
 		}
@@ -142,7 +142,10 @@ func TestMariaDBPlanTLS(t *testing.T) {
 		t.Fatalf("verify-full flags missing: %v", plan.Spec.Args)
 	}
 	tg.TLSMode = "disable"
-	plan2, _ := Build(tg, "mariadb-dump", t.TempDir())
+	plan2, err := Build(tg, "mariadb-dump", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer plan2.Cleanup()
 	if !contains(plan2.Spec.Args, "--skip-ssl") {
 		t.Fatalf("disable must use --skip-ssl: %v", plan2.Spec.Args)
@@ -177,6 +180,13 @@ func TestValidationRejectsUnsafeValues(t *testing.T) {
 		func(d *domain.DBTarget) { d.Password = "line1\nline2" },
 		func(d *domain.DBTarget) { d.TLSMode = "bogus" },
 		func(d *domain.DBTarget) { d.Type = "oracle" },
+		func(d *domain.DBTarget) { d.Database = "dbname=x host=evil" },
+		func(d *domain.DBTarget) { d.Database = "a b" },
+		func(d *domain.DBTarget) { d.Database = "a	b" },
+		func(d *domain.DBTarget) { d.Database = "postgres://evil/db" },
+		func(d *domain.DBTarget) { d.Database = "PostgreSQL://evil/db" },
+		func(d *domain.DBTarget) { d.Database = "postgres:evil" },
+		func(d *domain.DBTarget) { d.Database = "postgresql:evil" },
 	}
 	for i, m := range mut {
 		tg := target(domain.Postgres)
@@ -194,4 +204,106 @@ func contains(ss []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func TestMariaDBPlanHasNoTablespacesFlagOnlyForMySQL(t *testing.T) {
+	tg := target(domain.MariaDB)
+	tg.Port = 3306
+	plan, err := Build(tg, "mariadb-dump", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plan.Cleanup()
+	if contains(plan.Spec.Args, "--no-tablespaces") {
+		t.Fatalf("mariadb-dump rejects --no-tablespaces: %v", plan.Spec.Args)
+	}
+}
+
+func TestConnectionStringDatabaseOnlyRejectedForPostgres(t *testing.T) {
+	tg := target(domain.MySQL)
+	tg.Port = 3306
+	tg.Database = "a=b"
+	plan, err := Build(tg, "mysqldump", t.TempDir())
+	if err != nil {
+		t.Fatalf("mysql database with '=' should be allowed: %v", err)
+	}
+	plan.Cleanup()
+}
+
+func TestValidationErrorIsDeterministic(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		tg := target(domain.Postgres)
+		tg.Host, tg.User, tg.Database = "", "", ""
+		_, err := Build(tg, "pg_dump", t.TempDir())
+		if err == nil || err.Error() != "host is required" {
+			t.Fatalf("iteration %d: err = %v", i, err)
+		}
+	}
+}
+
+func TestFailedBuildLeavesNoFiles(t *testing.T) {
+	dir := t.TempDir()
+	tg := target(domain.Postgres)
+	tg.Database = "host=evil"
+	if _, err := Build(tg, "pg_dump", dir); err == nil {
+		t.Fatal("expected error")
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("credential files left behind: %v", entries)
+	}
+	// No failure path exists in the builders after the credential file is created.
+}
+
+func TestMariaDBOptionFileAndNoSecretInArgvEnv(t *testing.T) {
+	tg := target(domain.MariaDB)
+	tg.Port = 3306
+	plan, err := Build(tg, "mariadb-dump", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range plan.Spec.Args {
+		if strings.Contains(a, "s3cret") {
+			t.Fatal("password in args")
+		}
+	}
+	for _, e := range plan.Spec.Env {
+		if strings.Contains(e, "s3cret") {
+			t.Fatal("password in env")
+		}
+	}
+	file := strings.TrimPrefix(plan.Spec.Args[0], "--defaults-extra-file=")
+	data, err := os.ReadFile(file)
+	if err != nil || string(data) != "[client]\npassword=\"s3cret\"\n" {
+		t.Fatalf("option file = %q, %v", data, err)
+	}
+	plan.Cleanup()
+	if _, err := os.Stat(file); err == nil {
+		t.Fatal("cleanup must remove option file")
+	}
+}
+
+func TestMySQLOptionFilePermsAndCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permissions not applicable on windows")
+	}
+	for _, typ := range []domain.DBType{domain.MySQL, domain.MariaDB} {
+		tg := target(typ)
+		tg.Port = 3306
+		plan, err := Build(tg, "dump", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := strings.TrimPrefix(plan.Spec.Args[0], "--defaults-extra-file=")
+		st, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Errorf("%s option file perms = %v", typ, st.Mode().Perm())
+		}
+		plan.Cleanup()
+		if _, err := os.Stat(file); err == nil {
+			t.Errorf("%s: cleanup must remove option file", typ)
+		}
+	}
 }
