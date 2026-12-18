@@ -39,6 +39,8 @@ type Account struct {
 	LastTestAt      *time.Time
 	LastTestOK      *bool
 	LastTestMessage string
+	// SecretsUnreadable true bila secrets_enc gagal didekripsi (korup / kunci salah); Secrets kosong.
+	SecretsUnreadable bool
 }
 
 // Input adalah payload create/update. Pada update, field rahasia kosong = tidak diubah.
@@ -50,16 +52,17 @@ type Input struct {
 }
 
 type PublicAccount struct {
-	ID              string          `json:"id"`
-	Name            string          `json:"name"`
-	Provider        Provider        `json:"provider"`
-	Config          json.RawMessage `json:"config"`
-	SecretsSet      map[string]bool `json:"secrets_set"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
-	LastTestAt      *time.Time      `json:"last_test_at"`
-	LastTestOK      *bool           `json:"last_test_ok"`
-	LastTestMessage string          `json:"last_test_message"`
+	ID                string          `json:"id"`
+	Name              string          `json:"name"`
+	Provider          Provider        `json:"provider"`
+	Config            json.RawMessage `json:"config"`
+	SecretsSet        map[string]bool `json:"secrets_set"`
+	CreatedAt         time.Time       `json:"created_at"`
+	UpdatedAt         time.Time       `json:"updated_at"`
+	LastTestAt        *time.Time      `json:"last_test_at"`
+	LastTestOK        *bool           `json:"last_test_ok"`
+	LastTestMessage   string          `json:"last_test_message"`
+	SecretsUnreadable bool            `json:"secrets_unreadable"`
 }
 
 func (a Account) Public() PublicAccount {
@@ -67,5 +70,6 @@ func (a Account) Public() PublicAccount {
 		ID: a.ID, Name: a.Name, Provider: a.Provider, Config: a.Config, SecretsSet: a.Secrets.Set(),
 		CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt,
 		LastTestAt: a.LastTestAt, LastTestOK: a.LastTestOK, LastTestMessage: a.LastTestMessage,
+		SecretsUnreadable: a.SecretsUnreadable,
 	}
 }

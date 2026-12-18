@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"vaultory/internal/domain"
 	"vaultory/internal/secret"
@@ -19,12 +22,20 @@ import (
 var (
 	ErrNotFound  = errors.New("accounts: not found")
 	ErrNameTaken = errors.New("accounts: name already in use")
+	// ErrInvalid membungkus semua kegagalan validasi input (API: 400).
+	ErrInvalid = errors.New("accounts: invalid input")
+	// ErrProviderChange dikembalikan saat Update mencoba mengganti provider; membungkus ErrInvalid.
+	ErrProviderChange = fmt.Errorf("%w: provider cannot be changed", ErrInvalid)
 )
 
-// InUseError dikembalikan saat akun masih dipakai job.
+// InUseError dikembalikan saat akun masih dipakai job (Jobs terisi) atau
+// masih direferensikan riwayat eksekusi (Jobs kosong).
 type InUseError struct{ Jobs []string }
 
 func (e *InUseError) Error() string {
+	if len(e.Jobs) == 0 {
+		return "storage account is referenced by backup run history"
+	}
 	return "storage account is used by: " + strings.Join(e.Jobs, ", ")
 }
 
@@ -61,7 +72,9 @@ func (s *Store) decrypt(enc string) (storage.Secrets, error) {
 	return sec, json.Unmarshal(b, &sec)
 }
 
-func (s *Store) scan(row interface{ Scan(...any) error }) (Account, error) {
+// scan membaca satu baris. Bila tolerant, kegagalan dekripsi rahasia tidak menggagalkan
+// pemanggilan: Secrets dikosongkan dan SecretsUnreadable di-set.
+func (s *Store) scan(row interface{ Scan(...any) error }, tolerant bool) (Account, error) {
 	var a Account
 	var prov, cfg, enc, created, updated string
 	var testAt sql.NullString
@@ -73,7 +86,11 @@ func (s *Store) scan(row interface{ Scan(...any) error }) (Account, error) {
 	a.Config = json.RawMessage(cfg)
 	var err error
 	if a.Secrets, err = s.decrypt(enc); err != nil {
-		return Account{}, fmt.Errorf("account %s: %w", a.Name, err)
+		if !tolerant {
+			return Account{}, fmt.Errorf("account %s: %w", a.Name, err)
+		}
+		a.Secrets = storage.Secrets{}
+		a.SecretsUnreadable = true
 	}
 	a.CreatedAt, _ = domain.ParseTime(created)
 	a.UpdatedAt, _ = domain.ParseTime(updated)
@@ -88,24 +105,101 @@ func (s *Store) scan(row interface{ Scan(...any) error }) (Account, error) {
 	return a, nil
 }
 
+func sqliteCode(err error) (int, bool) {
+	var se *sqlite.Error
+	if errors.As(err, &se) {
+		return se.Code(), true
+	}
+	return 0, false
+}
+
 func isUnique(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+	if err == nil {
+		return false
+	}
+	if c, ok := sqliteCode(err); ok && (c == sqlite3.SQLITE_CONSTRAINT_UNIQUE || c == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY) {
+		return true
+	}
+	return strings.Contains(err.Error(), "UNIQUE constraint failed")
+}
+
+func isForeignKey(err error) bool {
+	if err == nil {
+		return false
+	}
+	if c, ok := sqliteCode(err); ok && c == sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY {
+		return true
+	}
+	return strings.Contains(err.Error(), "FOREIGN KEY constraint failed")
+}
+
+// validate memeriksa input; mengembalikan nama yang sudah di-trim dan config ternormalisasi
+// (kosong menjadi "{}"). Config harus berupa JSON object.
+func validate(in Input) (name, cfg string, err error) {
+	name = strings.TrimSpace(in.Name)
+	if name == "" {
+		return "", "", fmt.Errorf("%w: name is required", ErrInvalid)
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return "", "", fmt.Errorf("%w: name contains control characters", ErrInvalid)
+		}
+	}
+	if !in.Provider.Valid() {
+		return "", "", fmt.Errorf("%w: unknown provider %q", ErrInvalid, in.Provider)
+	}
+	cfg = strings.TrimSpace(string(in.Config))
+	if cfg == "" {
+		cfg = "{}"
+	}
+	var obj map[string]json.RawMessage
+	if !json.Valid([]byte(cfg)) || json.Unmarshal([]byte(cfg), &obj) != nil || obj == nil {
+		return "", "", fmt.Errorf("%w: config must be a JSON object", ErrInvalid)
+	}
+	return name, cfg, nil
+}
+
+// withWriteTx menjalankan fn dalam transaksi BEGIN IMMEDIATE (write lock diambil di awal,
+// menunggu sesuai busy_timeout) sehingga read-modify-write tidak berinterleave dengan penulis lain.
+func (s *Store) withWriteTx(ctx context.Context, fn func(c *sql.Conn) error) error {
+	c, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if _, err := c.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = c.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+	if err := fn(c); err != nil {
+		return err
+	}
+	if _, err := c.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func (s *Store) Create(ctx context.Context, in Input) (Account, error) {
+	name, cfg, err := validate(in)
+	if err != nil {
+		return Account{}, err
+	}
 	enc, err := s.encrypt(in.Secrets)
 	if err != nil {
 		return Account{}, err
 	}
 	id := uuid.NewString()
 	now := domain.FormatTime(s.now())
-	cfg := string(in.Config)
-	if cfg == "" {
-		cfg = "{}"
-	}
 	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO storage_accounts(id,name,provider,config_json,secrets_enc,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`,
-		id, in.Name, string(in.Provider), cfg, enc, now, now)
+		id, name, string(in.Provider), cfg, enc, now, now)
 	if isUnique(err) {
 		return Account{}, ErrNameTaken
 	}
@@ -116,13 +210,15 @@ func (s *Store) Create(ctx context.Context, in Input) (Account, error) {
 }
 
 func (s *Store) Get(ctx context.Context, id string) (Account, error) {
-	a, err := s.scan(s.db.QueryRowContext(ctx, `SELECT `+cols+` FROM storage_accounts WHERE id = ?`, id))
+	a, err := s.scan(s.db.QueryRowContext(ctx, `SELECT `+cols+` FROM storage_accounts WHERE id = ?`, id), false)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
 	return a, err
 }
 
+// List mengembalikan semua akun; akun dengan rahasia yang tidak terbaca tetap muncul
+// dengan SecretsUnreadable = true.
 func (s *Store) List(ctx context.Context) ([]Account, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+cols+` FROM storage_accounts ORDER BY provider, name`)
 	if err != nil {
@@ -131,7 +227,7 @@ func (s *Store) List(ctx context.Context) ([]Account, error) {
 	defer rows.Close()
 	var out []Account
 	for rows.Next() {
-		a, err := s.scan(rows)
+		a, err := s.scan(rows, true)
 		if err != nil {
 			return nil, err
 		}
@@ -141,62 +237,79 @@ func (s *Store) List(ctx context.Context) ([]Account, error) {
 }
 
 // Update mengganti nama dan config; rahasia di-merge (field kosong dipertahankan). Provider tidak boleh berubah.
+// Read-modify-write berjalan dalam satu transaksi write agar tidak menimpa update konkuren.
 func (s *Store) Update(ctx context.Context, id string, in Input) (Account, error) {
-	cur, err := s.Get(ctx, id)
+	name, cfg, err := validate(in)
 	if err != nil {
 		return Account{}, err
 	}
-	if in.Provider != cur.Provider {
-		return Account{}, errors.New("accounts: provider cannot be changed")
-	}
-	enc, err := s.encrypt(cur.Secrets.Merge(in.Secrets))
-	if err != nil {
-		return Account{}, err
-	}
-	cfg := string(in.Config)
-	if cfg == "" {
-		cfg = "{}"
-	}
-	_, err = s.db.ExecContext(ctx,
-		`UPDATE storage_accounts SET name=?, config_json=?, secrets_enc=?, updated_at=? WHERE id=?`,
-		in.Name, cfg, enc, domain.FormatTime(s.now()), id)
-	if isUnique(err) {
-		return Account{}, ErrNameTaken
-	}
+	err = s.withWriteTx(ctx, func(c *sql.Conn) error {
+		cur, err := s.scan(c.QueryRowContext(ctx, `SELECT `+cols+` FROM storage_accounts WHERE id = ?`, id), false)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if in.Provider != cur.Provider {
+			return ErrProviderChange
+		}
+		enc, err := s.encrypt(cur.Secrets.Merge(in.Secrets))
+		if err != nil {
+			return err
+		}
+		_, err = c.ExecContext(ctx,
+			`UPDATE storage_accounts SET name=?, config_json=?, secrets_enc=?, updated_at=? WHERE id=?`,
+			name, cfg, enc, domain.FormatTime(s.now()), id)
+		if isUnique(err) {
+			return ErrNameTaken
+		}
+		return err
+	})
 	if err != nil {
 		return Account{}, err
 	}
 	return s.Get(ctx, id)
 }
 
+// Delete menghapus akun; pengecekan pemakaian dan DELETE dilakukan atomik. Pelanggaran FK
+// (mis. riwayat eksekusi di execution_destinations) dipetakan ke InUseError tanpa daftar job.
 func (s *Store) Delete(ctx context.Context, id string) error {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT j.name FROM backup_job_destinations d JOIN backup_jobs j ON j.id = d.job_id
-		 WHERE d.account_id = ? ORDER BY j.name`, id)
-	if err != nil {
-		return err
-	}
-	var jobs []string
-	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
-			rows.Close()
+	return s.withWriteTx(ctx, func(c *sql.Conn) error {
+		rows, err := c.QueryContext(ctx,
+			`SELECT j.name FROM backup_job_destinations d JOIN backup_jobs j ON j.id = d.job_id
+			 WHERE d.account_id = ? ORDER BY j.name`, id)
+		if err != nil {
 			return err
 		}
-		jobs = append(jobs, n)
-	}
-	rows.Close()
-	if len(jobs) > 0 {
-		return &InUseError{Jobs: jobs}
-	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM storage_accounts WHERE id = ?`, id)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
-	}
-	return nil
+		var jobs []string
+		for rows.Next() {
+			var n string
+			if err := rows.Scan(&n); err != nil {
+				rows.Close()
+				return err
+			}
+			jobs = append(jobs, n)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(jobs) > 0 {
+			return &InUseError{Jobs: jobs}
+		}
+		res, err := c.ExecContext(ctx, `DELETE FROM storage_accounts WHERE id = ?`, id)
+		if isForeignKey(err) {
+			return &InUseError{}
+		}
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (s *Store) RecordTest(ctx context.Context, id string, ok bool, message string) error {
@@ -204,8 +317,14 @@ func (s *Store) RecordTest(ctx context.Context, id string, ok bool, message stri
 	if ok {
 		v = 1
 	}
-	_, err := s.db.ExecContext(ctx,
+	res, err := s.db.ExecContext(ctx,
 		`UPDATE storage_accounts SET last_test_at=?, last_test_ok=?, last_test_message=? WHERE id=?`,
 		domain.FormatTime(s.now()), v, message, id)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

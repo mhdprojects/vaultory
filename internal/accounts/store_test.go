@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"vaultory/internal/database/dbtest"
@@ -186,5 +188,185 @@ func TestNoPlaintextSecretsInDBOrJSON(t *testing.T) {
 	}
 	if got.Secrets.Password != "pw2-PLAIN" || got.Secrets.SecretKey != "sk-PLAIN" {
 		t.Fatalf("round trip wrong: %+v", got.Secrets)
+	}
+}
+
+func TestDeleteBlockedByExecutionHistory(t *testing.T) {
+	s, db := newStore(t)
+	ctx := context.Background()
+	a, _ := s.Create(ctx, gdrive("g", "t"))
+	mustExec(t, db, `INSERT INTO backup_jobs(id,name,job_type,files_config_json,created_at,updated_at) VALUES('j1','Nightly','files','{"paths":["/x"]}','x','x')`)
+	mustExec(t, db, `INSERT INTO backup_executions(id,job_id,trigger_type,status,queued_at) VALUES('e1','j1','manual','succeeded','x')`)
+	mustExec(t, db, `INSERT INTO execution_destinations(id,execution_id,account_id,object_key,status) VALUES('d1','e1',?, 'k','succeeded')`, a.ID)
+	err := s.Delete(ctx, a.ID)
+	var inUse *InUseError
+	if !errors.As(err, &inUse) {
+		t.Fatalf("want InUseError, got %v", err)
+	}
+	if strings.Contains(err.Error(), "FOREIGN KEY") {
+		t.Fatalf("raw FK error leaked: %v", err)
+	}
+	if _, err := s.Get(ctx, a.ID); err != nil {
+		t.Fatalf("account must survive: %v", err)
+	}
+}
+
+func TestDeleteUnknownID(t *testing.T) {
+	s, _ := newStore(t)
+	if err := s.Delete(context.Background(), "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("want ErrNotFound, got %v", err)
+	}
+}
+
+func mustExec(t *testing.T, db *sql.DB, q string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(q, args...); err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+}
+
+func TestValidation(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+	good, err := s.Create(ctx, gdrive("ok", "t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := map[string]Input{
+		"empty name":    {Name: "   ", Provider: ProviderLocal, Config: raw(`{"a":1}`)},
+		"control char":  {Name: "a\x00b", Provider: ProviderLocal, Config: raw(`{"a":1}`)},
+		"newline":       {Name: "a\nb", Provider: ProviderLocal, Config: raw(`{"a":1}`)},
+		"bad provider":  {Name: "x", Provider: "nope", Config: raw(`{"a":1}`)},
+		"invalid json":  {Name: "x", Provider: ProviderLocal, Config: raw(`{bad`)},
+		"not an object": {Name: "x", Provider: ProviderLocal, Config: raw(`[1]`)},
+		"null config":   {Name: "x", Provider: ProviderLocal, Config: raw(`null`)},
+		"string config": {Name: "x", Provider: ProviderLocal, Config: raw(`"s"`)},
+	}
+	for name, in := range bad {
+		if _, err := s.Create(ctx, in); !errors.Is(err, ErrInvalid) {
+			t.Errorf("create %s: want ErrInvalid, got %v", name, err)
+		}
+		up := in
+		up.Provider = ProviderGDrive
+		if name == "bad provider" {
+			up.Provider = "nope"
+		}
+		if _, err := s.Update(ctx, good.ID, up); !errors.Is(err, ErrInvalid) {
+			t.Errorf("update %s: want ErrInvalid, got %v", name, err)
+		}
+	}
+}
+
+func TestUpdateProviderChangeSentinel(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+	a, _ := s.Create(ctx, gdrive("g", "t"))
+	_, err := s.Update(ctx, a.ID, Input{Name: "g", Provider: ProviderS3, Config: raw(`{"a":1}`)})
+	if !errors.Is(err, ErrProviderChange) || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("want ErrProviderChange wrapping ErrInvalid, got %v", err)
+	}
+}
+
+func TestUpdateDuplicateName(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+	s.Create(ctx, gdrive("one", "t"))
+	b, _ := s.Create(ctx, gdrive("two", "t"))
+	if _, err := s.Update(ctx, b.ID, gdrive("one", "")); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("want ErrNameTaken, got %v", err)
+	}
+}
+
+func TestListToleratesCorruptSecrets(t *testing.T) {
+	s, db := newStore(t)
+	ctx := context.Background()
+	s.Create(ctx, gdrive("a-good", "t"))
+	bad, _ := s.Create(ctx, gdrive("b-bad", "t"))
+	mustExec(t, db, `UPDATE storage_accounts SET secrets_enc='v1:corrupt!!' WHERE id=?`, bad.ID)
+	list, err := s.List(ctx)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list = %d err=%v", len(list), err)
+	}
+	var good, broken Account
+	for _, a := range list {
+		if a.ID == bad.ID {
+			broken = a
+		} else {
+			good = a
+		}
+	}
+	if !broken.SecretsUnreadable || len(broken.Public().SecretsSet) != 0 || !broken.Public().SecretsUnreadable {
+		t.Fatalf("broken account not flagged: %+v", broken)
+	}
+	if good.SecretsUnreadable || good.Secrets.RefreshToken != "t" {
+		t.Fatalf("good account wrong: %+v", good)
+	}
+	b, _ := json.Marshal(broken.Public())
+	if !strings.Contains(string(b), `"secrets_unreadable":true`) {
+		t.Fatalf("json missing flag: %s", b)
+	}
+	if _, err := s.Get(ctx, bad.ID); err == nil {
+		t.Fatal("Get should still return decrypt error")
+	}
+}
+
+func TestRecordTestUnknownID(t *testing.T) {
+	s, _ := newStore(t)
+	if err := s.RecordTest(context.Background(), "nope", true, ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("want ErrNotFound, got %v", err)
+	}
+}
+
+func TestConcurrentUpdatesKeepAllSecrets(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+	a, err := s.Create(ctx, Input{Name: "c", Provider: ProviderS3, Config: raw(`{"a":1}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := []func(*storage.Secrets, string){
+		func(s *storage.Secrets, v string) { s.Password = v },
+		func(s *storage.Secrets, v string) { s.PrivateKey = v },
+		func(s *storage.Secrets, v string) { s.Passphrase = v },
+		func(s *storage.Secrets, v string) { s.ClientSecret = v },
+		func(s *storage.Secrets, v string) { s.RefreshToken = v },
+		func(s *storage.Secrets, v string) { s.AccessKey = v },
+		func(s *storage.Secrets, v string) { s.SecretKey = v },
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for i, set := range fields {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			in := Input{Name: "c", Provider: ProviderS3, Config: raw(`{"a":1}`)}
+			set(&in.Secrets, fmt.Sprintf("v%d", i))
+			if _, err := s.Update(ctx, a.ID, in); err != nil {
+				errs <- err
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := s.RecordTest(ctx, a.ID, true, "ok"); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	got, err := s.Get(ctx, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec := got.Secrets
+	if sec.Password == "" || sec.PrivateKey == "" || sec.Passphrase == "" || sec.ClientSecret == "" ||
+		sec.RefreshToken == "" || sec.AccessKey == "" || sec.SecretKey == "" {
+		t.Fatalf("lost secret update: %+v", map[string]bool(sec.Set()))
+	}
+	if got.LastTestOK == nil || !*got.LastTestOK {
+		t.Fatal("RecordTest lost")
 	}
 }
