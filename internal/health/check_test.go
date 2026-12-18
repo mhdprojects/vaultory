@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"errors"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -112,5 +113,97 @@ func TestCheckIncompatibleIsDegraded(t *testing.T) {
 	}
 	if r.ServerVersion != "16.2" {
 		t.Fatalf("%+v", r)
+	}
+}
+
+func TestCheckRejectsInvalidType(t *testing.T) {
+	called := false
+	d := deps{}.toDeps()
+	d.Resolve = func(dir, name string) (string, error) { called = true; return "", nil }
+	tg := target()
+	tg.Type = "oracle"
+	r := NewChecker(d).Check(context.Background(), tg)
+	if r.Status != domain.Unhealthy || r.Message != "unsupported database type" || called {
+		t.Fatalf("%+v called=%v", r, called)
+	}
+}
+
+func TestCheckPingTimeout(t *testing.T) {
+	d := deps{toolVer: v(16, 2, "")}.toDeps()
+	d.Ping = func(ctx context.Context, tg domain.DBTarget) (tools.Version, time.Duration, error) {
+		<-ctx.Done()
+		return tools.Version{}, 0, ctx.Err()
+	}
+	c := NewChecker(d)
+	c.pingTimeout = 50 * time.Millisecond
+	done := make(chan domain.HealthResult, 1)
+	go func() { done <- c.Check(context.Background(), target()) }()
+	select {
+	case r := <-done:
+		if r.Status != domain.Unhealthy || !strings.Contains(r.Message, "cannot connect") {
+			t.Fatalf("%+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Check did not honour ping timeout")
+	}
+}
+
+func TestCheckRedactsEscapedPassword(t *testing.T) {
+	const pw = "p@ss:w/rd"
+	tg := target()
+	tg.Password = pw
+	for name, leak := range map[string]string{
+		"raw":   pw,
+		"query": url.QueryEscape(pw),
+		"path":  url.PathEscape(pw),
+	} {
+		c := NewChecker(deps{toolVer: v(16, 2, ""), pingErr: errors.New("dial postgres://u:" + leak + "@h:5432/d failed")}.toDeps())
+		r := c.Check(context.Background(), tg)
+		for _, bad := range []string{pw, url.QueryEscape(pw), url.PathEscape(pw)} {
+			if strings.Contains(r.Message, bad) {
+				t.Errorf("%s: message leaks %q: %q", name, bad, r.Message)
+			}
+		}
+		if r.Status != domain.Unhealthy {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+}
+
+func TestRedactEmptyPasswordIsNoop(t *testing.T) {
+	if got := redact("abc", ""); got != "abc" {
+		t.Fatal(got)
+	}
+}
+
+func TestCheckToolVersionErrorRedactsPassword(t *testing.T) {
+	c := NewChecker(deps{toolErr: errors.New("failed with topsecret in output")}.toDeps())
+	r := c.Check(context.Background(), target())
+	if r.Status != domain.Unhealthy || strings.Contains(r.Message, "topsecret") || !strings.Contains(r.Message, "cannot run") {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestCheckMySQLAndMariaDB(t *testing.T) {
+	my := target()
+	my.Type = domain.MySQL
+	c := NewChecker(deps{toolVer: v(8, 0, ""), serverVer: v(8, 0, tools.FlavorMySQL), latency: time.Millisecond}.toDeps())
+	if r := c.Check(context.Background(), my); r.Status != domain.Healthy {
+		t.Fatalf("mysql: %+v", r)
+	}
+	// MySQL-typed connection against a MariaDB server is flagged.
+	c = NewChecker(deps{toolVer: v(8, 0, ""), serverVer: v(10, 11, tools.FlavorMariaDB)}.toDeps())
+	if r := c.Check(context.Background(), my); r.Status != domain.Degraded || !strings.Contains(r.Message, "MariaDB") {
+		t.Fatalf("mysql vs mariadb: %+v", r)
+	}
+	ma := target()
+	ma.Type = domain.MariaDB
+	c = NewChecker(deps{toolVer: v(11, 4, tools.FlavorMariaDB), serverVer: v(10, 11, tools.FlavorMariaDB)}.toDeps())
+	if r := c.Check(context.Background(), ma); r.Status != domain.Healthy {
+		t.Fatalf("mariadb: %+v", r)
+	}
+	c = NewChecker(deps{toolVer: v(11, 4, tools.FlavorMariaDB), serverVer: v(8, 0, tools.FlavorMySQL)}.toDeps())
+	if r := c.Check(context.Background(), ma); r.Status != domain.Degraded || !strings.Contains(r.Message, "MySQL") {
+		t.Fatalf("mariadb vs mysql: %+v", r)
 	}
 }

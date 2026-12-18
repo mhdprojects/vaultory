@@ -4,6 +4,7 @@ package health
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -22,19 +23,31 @@ func DefaultDeps() Deps {
 	return Deps{Resolve: tools.Resolve, ToolVersion: tools.DetectVersion, Ping: realPing}
 }
 
-type Checker struct{ deps Deps }
+const defaultPingTimeout = 10 * time.Second
 
-func NewChecker(d Deps) *Checker { return &Checker{deps: d} }
+type Checker struct {
+	deps        Deps
+	pingTimeout time.Duration // batas waktu Ping; 0 = defaultPingTimeout
+}
 
+func NewChecker(d Deps) *Checker { return &Checker{deps: d, pingTimeout: defaultPingTimeout} }
+
+// redact menutup password (dan bentuk URL-escaped-nya) pada teks galat. Password kosong dilewati.
 func redact(s, secret string) string {
 	if secret == "" {
 		return s
 	}
-	return strings.ReplaceAll(s, secret, "***")
+	for _, v := range []string{secret, url.QueryEscape(secret), url.PathEscape(secret)} {
+		s = strings.ReplaceAll(s, v, "***")
+	}
+	return s
 }
 
 // Check berurutan: utilitas native → koneksi+autentikasi (latensi, versi server) → kompatibilitas versi.
 func (c *Checker) Check(ctx context.Context, t domain.DBTarget) domain.HealthResult {
+	if !t.Type.Valid() {
+		return domain.HealthResult{Status: domain.Unhealthy, Message: "unsupported database type"}
+	}
 	name := tools.DumpTool(t.Type)
 	path, err := c.deps.Resolve(t.ToolDir, name)
 	if err != nil {
@@ -48,7 +61,13 @@ func (c *Checker) Check(ctx context.Context, t domain.DBTarget) domain.HealthRes
 	}
 	res := domain.HealthResult{ToolVersion: tv.String()}
 
-	sv, latency, err := c.deps.Ping(ctx, t)
+	pt := c.pingTimeout
+	if pt <= 0 {
+		pt = defaultPingTimeout
+	}
+	pctx, cancel := context.WithTimeout(ctx, pt)
+	defer cancel()
+	sv, latency, err := c.deps.Ping(pctx, t)
 	if err != nil {
 		res.Status = domain.Unhealthy
 		res.Message = "cannot connect: " + redact(err.Error(), t.Password)
