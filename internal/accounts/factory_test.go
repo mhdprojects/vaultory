@@ -69,3 +69,17 @@ func TestPublicHidesSecrets(t *testing.T) {
 		t.Fatalf("secrets_set flags missing: %s", b)
 	}
 }
+
+func TestFactoryBuildsS3AndR2(t *testing.T) {
+	f := NewFactory()
+	sec := storage.Secrets{AccessKey: "a", SecretKey: "b"}
+	if _, err := f.Build(context.Background(), Account{Provider: ProviderS3, Config: raw(`{"region":"us-east-1","bucket":"b"}`), Secrets: sec}); err != nil {
+		t.Fatalf("s3: %v", err)
+	}
+	if _, err := f.Build(context.Background(), Account{Provider: ProviderR2, Config: raw(`{"account_id":"abc","bucket":"b"}`), Secrets: sec}); err != nil {
+		t.Fatalf("r2: %v", err)
+	}
+	if _, err := f.Build(context.Background(), Account{Provider: ProviderS3, Config: raw(`{"region":"us-east-1","bucket":"b"}`)}); err == nil {
+		t.Fatal("s3 without keys must fail")
+	}
+}

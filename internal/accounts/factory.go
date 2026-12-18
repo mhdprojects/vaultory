@@ -10,6 +10,7 @@ import (
 
 	"vaultory/internal/storage"
 	"vaultory/internal/storage/local"
+	"vaultory/internal/storage/objstore"
 )
 
 // ProviderFactory dipakai worker/retention untuk mendapatkan provider dari sebuah akun.
@@ -48,6 +49,26 @@ func (Factory) Build(ctx context.Context, a Account) (storage.Provider, error) {
 		p, err := local.New(c, a.Secrets)
 		if err != nil {
 			return nil, err // jangan bungkus *local.Provider nil ke dalam interface non-nil
+		}
+		return p, nil
+	case ProviderS3:
+		var c objstore.S3Config
+		if err := strictDecode(a.Config, &c); err != nil {
+			return nil, err
+		}
+		p, err := objstore.NewS3(c, a.Secrets)
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
+	case ProviderR2:
+		var c objstore.R2Config
+		if err := strictDecode(a.Config, &c); err != nil {
+			return nil, err
+		}
+		p, err := objstore.NewR2(c, a.Secrets)
+		if err != nil {
+			return nil, err
 		}
 		return p, nil
 	}
