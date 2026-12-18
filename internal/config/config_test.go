@@ -92,3 +92,43 @@ func TestIsLoopback(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicURLFromYAML(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	os.WriteFile(p, []byte("server:\n  public_url: https://backup.example.com/\n"), 0o600)
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.PublicURL != "https://backup.example.com/" {
+		t.Fatalf("public_url = %q", cfg.Server.PublicURL)
+	}
+	if got := cfg.OAuthRedirectURL(); got != "https://backup.example.com/api/v1/oauth/gdrive/callback" {
+		t.Fatalf("redirect = %q", got)
+	}
+}
+
+func TestOAuthRedirectURLDefaultsFromListen(t *testing.T) {
+	for listen, want := range map[string]string{
+		"127.0.0.1:8080": "http://127.0.0.1:8080/api/v1/oauth/gdrive/callback",
+		"0.0.0.0:9000":   "http://localhost:9000/api/v1/oauth/gdrive/callback",
+		":9000":          "http://localhost:9000/api/v1/oauth/gdrive/callback",
+		"[::1]:8080":     "http://[::1]:8080/api/v1/oauth/gdrive/callback",
+	} {
+		c := Default()
+		c.Server.Listen = listen
+		if got := c.OAuthRedirectURL(); got != want {
+			t.Errorf("%s: got %q want %q", listen, got, want)
+		}
+	}
+}
+
+func TestPublicURLValidation(t *testing.T) {
+	for _, bad := range []string{"backup.example.com", "ftp://x", "https://", "https://x/?q=1"} {
+		c := Default()
+		c.Server.PublicURL = bad
+		if err := c.validate(); err == nil {
+			t.Errorf("public_url %q must be rejected", bad)
+		}
+	}
+}

@@ -6,12 +6,14 @@ import (
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
 
+	"vaultory/internal/accounts"
 	"vaultory/internal/auth"
 )
 
 type Deps struct {
-	Auth    *auth.Service
-	Version string
+	Auth     *auth.Service
+	Accounts *accounts.Service
+	Version  string
 }
 
 func NewRouter(d Deps) http.Handler {
@@ -36,6 +38,29 @@ func NewRouter(d Deps) http.Handler {
 				r.Get("/me", ah.me)
 			})
 		})
+
+		if d.Accounts != nil {
+			sh := accountHandlers{svc: d.Accounts}
+			// callback OAuth publik (dilindungi state sekali-pakai, bukan sesi)
+			r.Get("/oauth/gdrive/callback", sh.gdriveCallback)
+
+			r.Group(func(r chi.Router) {
+				r.Use(requireAuth(d.Auth))
+				r.Route("/storage-accounts", func(r chi.Router) {
+					r.Get("/", sh.list)
+					r.Post("/", sh.create)
+					r.Post("/test", sh.testInput)
+					r.Post("/sftp-hostkey", sh.sftpHostKey)
+					r.Route("/{id}", func(r chi.Router) {
+						r.Get("/", sh.get)
+						r.Put("/", sh.update)
+						r.Delete("/", sh.delete)
+						r.Post("/test", sh.test)
+						r.Post("/gdrive/authorize", sh.gdriveAuthorize)
+					})
+				})
+			})
+		}
 
 		// Rute terautentikasi lain didaftarkan di plan berikutnya.
 		r.Group(func(r chi.Router) {

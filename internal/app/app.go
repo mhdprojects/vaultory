@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"vaultory/internal/accounts"
 	"vaultory/internal/api"
 	"vaultory/internal/auth"
 	"vaultory/internal/config"
@@ -37,9 +38,13 @@ func Run(ctx context.Context, cfg *config.Config, version string, log *slog.Logg
 	if err != nil {
 		return err
 	}
-	if _, err := secret.NewBox(key); err != nil { // gagal cepat bila key tidak valid
+	box, err := secret.NewBox(key)
+	if err != nil { // gagal cepat bila key tidak valid
 		return err
 	}
+	redirectURL := cfg.OAuthRedirectURL()
+	accountSvc := accounts.NewService(accounts.NewStore(db, box), accounts.NewFactory(), redirectURL)
+	log.Info("google drive oauth redirect uri (register this in Google Cloud Console)", "uri", redirectURL)
 
 	authSvc := auth.NewService(auth.NewStore(db), auth.NewLimiter(5, 15*time.Minute), 12*time.Hour)
 
@@ -49,7 +54,7 @@ func Run(ctx context.Context, cfg *config.Config, version string, log *slog.Logg
 
 	srv := &http.Server{
 		Addr:              cfg.Server.Listen,
-		Handler:           api.NewRouter(api.Deps{Auth: authSvc, Version: version}),
+		Handler:           api.NewRouter(api.Deps{Auth: authSvc, Accounts: accountSvc, Version: version}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

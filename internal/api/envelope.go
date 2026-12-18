@@ -10,6 +10,7 @@ import (
 type apiError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	Details any    `json:"details,omitempty"`
 }
 
 type envelope struct {
@@ -29,6 +30,15 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, messag
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(envelope{
 		Error:     &apiError{Code: code, Message: message},
+		RequestID: chimw.GetReqID(r.Context()),
+	})
+}
+
+func writeErrorDetails(w http.ResponseWriter, r *http.Request, status int, code, message string, details any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(envelope{
+		Error:     &apiError{Code: code, Message: message, Details: details},
 		RequestID: chimw.GetReqID(r.Context()),
 	})
 }

@@ -3,8 +3,10 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -18,7 +20,25 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Listen string `yaml:"listen"`
+	Listen    string `yaml:"listen"`
+	PublicURL string `yaml:"public_url"` // opsional; basis redirect URI OAuth (wajib di belakang reverse proxy)
+}
+
+const oauthCallbackPath = "/api/v1/oauth/gdrive/callback"
+
+// OAuthRedirectURL: redirect URI Google Drive yang tetap. Dihitung dari konfigurasi saja.
+func (c *Config) OAuthRedirectURL() string {
+	if base := strings.TrimRight(strings.TrimSpace(c.Server.PublicURL), "/"); base != "" {
+		return base + oauthCallbackPath
+	}
+	host, port, err := net.SplitHostPort(c.Server.Listen)
+	if err != nil {
+		return "" // tidak terjadi setelah validate(); Service menolak authorize bila kosong
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		host = "localhost"
+	}
+	return "http://" + net.JoinHostPort(host, port) + oauthCallbackPath
 }
 
 type WorkerConfig struct {
@@ -77,6 +97,12 @@ func Load(path string) (*Config, error) {
 func (c *Config) validate() error {
 	if _, _, err := net.SplitHostPort(c.Server.Listen); err != nil {
 		return fmt.Errorf("server.listen %q: %w", c.Server.Listen, err)
+	}
+	if c.Server.PublicURL != "" {
+		u, err := url.Parse(c.Server.PublicURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("server.public_url %q must be an http(s) URL without query or fragment", c.Server.PublicURL)
+		}
 	}
 	if c.Worker.MaxConcurrentJobs < 1 {
 		return fmt.Errorf("worker.max_concurrent_jobs must be >= 1")
