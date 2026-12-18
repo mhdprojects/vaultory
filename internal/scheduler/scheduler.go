@@ -120,7 +120,7 @@ func (s *Scheduler) Sync(ctx context.Context) error {
 			s.log.Error("invalid schedule, job skipped", "job", j.Name, "schedule", j.ScheduleCron, "timezone", j.Timezone, "error", err)
 			continue
 		}
-		id := s.c.Schedule(sched, cron.FuncJob(func() { s.trigger(context.Background(), j, domain.TriggerSchedule) }))
+		id := s.c.Schedule(sched, s.cronJob(j))
 		s.entries[j.ID] = entry{id: id, name: j.Name}
 	}
 	return nil
@@ -142,16 +142,35 @@ func (s *Scheduler) NextRun() (time.Time, string, bool) {
 	if s.c == nil {
 		return best, name, false
 	}
+	names := make(map[cron.EntryID]string, len(s.entries))
 	for _, e := range s.entries {
-		n := s.c.Entry(e.id).Next
-		if n.IsZero() {
+		names[e.id] = e.name
+	}
+	for _, ce := range s.c.Entries() {
+		n, ok := names[ce.ID]
+		if !ok || ce.Next.IsZero() {
 			continue
 		}
-		if !found || n.Before(best) {
-			best, name, found = n, e.name, true
+		if !found || ce.Next.Before(best) {
+			best, name, found = ce.Next, n, true
 		}
 	}
 	return best, name, found
+}
+
+// slogCron menyesuaikan slog.Logger ke antarmuka cron.Logger.
+type slogCron struct{ log *slog.Logger }
+
+func (l slogCron) Info(msg string, kv ...any) { l.log.Info("cron: "+msg, kv...) }
+func (l slogCron) Error(err error, msg string, kv ...any) {
+	l.log.Error("cron: "+msg, append(kv, "error", err)...)
+}
+
+// cronJob membungkus trigger dengan pemulihan panic agar panic di callback tidak menjatuhkan proses.
+func (s *Scheduler) cronJob(j jobs.Job) cron.Job {
+	return cron.NewChain(cron.Recover(slogCron{s.log})).Then(cron.FuncJob(func() {
+		s.trigger(context.Background(), j, domain.TriggerSchedule)
+	}))
 }
 
 func (s *Scheduler) trigger(ctx context.Context, j jobs.Job, trig domain.Trigger) {
@@ -181,12 +200,20 @@ func (s *Scheduler) catchUp(ctx context.Context) {
 	}
 	now := s.now()
 	for _, j := range list {
+		// Sengaja: LastQueuedAt mencakup semua trigger (termasuk manual), sehingga run manual setelah
+		// jadwal terakhir juga dianggap "sudah jalan". Job yang belum pernah jalan memakai CreatedAt sebagai dasar.
 		last := j.CreatedAt
-		if l, err := s.q.LastQueuedAt(ctx, j.ID); err == nil && l != nil && l.After(last) {
+		l, err := s.q.LastQueuedAt(ctx, j.ID)
+		if err != nil {
+			s.log.Error("catch-up: last queued time, job skipped", "job", j.Name, "error", err)
+			continue
+		}
+		if l != nil && l.After(last) {
 			last = *l
 		}
 		missed, err := Missed(j.ScheduleCron, j.Timezone, last, now)
 		if err != nil {
+			s.log.Error("catch-up: invalid schedule, job skipped", "job", j.Name, "schedule", j.ScheduleCron, "timezone", j.Timezone, "error", err)
 			continue
 		}
 		if missed {

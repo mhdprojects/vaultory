@@ -1,9 +1,12 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -173,5 +176,63 @@ func TestCatchUpSkipPolicyDoesNothing(t *testing.T) {
 	s.catchUp(context.Background())
 	if len(q.enqueued) != 0 {
 		t.Fatalf("skip policy must not enqueue: %v", q.enqueued)
+	}
+}
+
+type panicQueue struct{ fakeQueue }
+
+func (q *panicQueue) Enqueue(ctx context.Context, jobID string, trig domain.Trigger, allowOverlap bool) (executions.Execution, error) {
+	panic("boom")
+}
+
+func TestCronJobRecoversFromPanic(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	s := New(&fakeJobs{}, &panicQueue{}, nil, func(context.Context) string { return "skip" }, log)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("panic escaped the cron job: %v", r)
+			}
+		}()
+		s.cronJob(job("a", "@daily", "UTC", time.Now())).Run()
+	}()
+	if !strings.Contains(buf.String(), "panic") {
+		t.Fatalf("panic must be logged, log=%q", buf.String())
+	}
+}
+
+type errLastQueue struct{ fakeQueue }
+
+func (q *errLastQueue) LastQueuedAt(ctx context.Context, jobID string) (*time.Time, error) {
+	return nil, errors.New("db closed")
+}
+
+func TestCatchUpSkipsJobWhenLastQueuedAtFails(t *testing.T) {
+	now := time.Date(2026, 3, 5, 12, 0, 0, 0, time.UTC)
+	fj := &fakeJobs{list: []jobs.Job{job("stale", "0 2 * * *", "UTC", now.AddDate(0, 0, -3))}}
+	q := &errLastQueue{}
+	var buf bytes.Buffer
+	s := New(fj, q, nil, func(context.Context) string { return "run_once" }, slog.New(slog.NewTextHandler(&buf, nil)))
+	s.now = func() time.Time { return now }
+	s.catchUp(context.Background())
+	if len(q.enqueued) != 0 {
+		t.Fatalf("LastQueuedAt error must skip the job, enqueued=%v", q.enqueued)
+	}
+	if !strings.Contains(buf.String(), "db closed") {
+		t.Fatalf("LastQueuedAt error must be logged, log=%q", buf.String())
+	}
+}
+
+func TestCatchUpLogsInvalidSchedule(t *testing.T) {
+	now := time.Date(2026, 3, 5, 12, 0, 0, 0, time.UTC)
+	fj := &fakeJobs{list: []jobs.Job{job("bad", "not cron", "UTC", now.AddDate(0, 0, -3))}}
+	q := &fakeQueue{}
+	var buf bytes.Buffer
+	s := New(fj, q, nil, func(context.Context) string { return "run_once" }, slog.New(slog.NewTextHandler(&buf, nil)))
+	s.now = func() time.Time { return now }
+	s.catchUp(context.Background())
+	if len(q.enqueued) != 0 || !strings.Contains(buf.String(), "job=") {
+		t.Fatalf("invalid schedule must be logged and skipped: enqueued=%v log=%q", q.enqueued, buf.String())
 	}
 }
