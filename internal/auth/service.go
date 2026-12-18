@@ -32,6 +32,12 @@ type Service struct {
 	// allocate Argon2 memory in parallel. Serializing logins is acceptable
 	// for a single-admin tool.
 	loginMu sync.Mutex
+
+	// setupMu serializes Setup. Setup is unauthenticated, so it checks the
+	// setup state before hashing (rejecting cheaply once setup is done) and
+	// holds this lock across hash+create so at most one setup Argon2 hash
+	// (64 MiB) is in flight at a time.
+	setupMu sync.Mutex
 }
 
 func NewService(store *Store, limiter *Limiter, ttl time.Duration) *Service {
@@ -53,6 +59,19 @@ func (s *Service) Setup(ctx context.Context, username, password string) (User, s
 	}
 	if len(password) < minPassword {
 		return User{}, "", ErrInvalidInput
+	}
+
+	s.setupMu.Lock()
+	defer s.setupMu.Unlock()
+
+	// Cheap pre-check before the expensive hash; CreateFirstUser remains the
+	// authoritative atomic guard.
+	need, err := s.NeedsSetup(ctx)
+	if err != nil {
+		return User{}, "", err
+	}
+	if !need {
+		return User{}, "", ErrSetupDone
 	}
 	hash, err := HashPassword(password)
 	if err != nil {

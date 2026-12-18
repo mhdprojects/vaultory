@@ -58,6 +58,72 @@ func TestSetupValidation(t *testing.T) {
 	}
 }
 
+// After setup is complete, Setup must reject with ErrSetupDone without
+// running an Argon2 hash (unauthenticated callers must not be able to force
+// 64 MiB allocations). 20 rejected calls must take less than ~2 hashes.
+func TestSetupDoneSkipsHashing(t *testing.T) {
+	svc := newService(t)
+	ctx := context.Background()
+	if _, _, err := svc.Setup(ctx, "admin", "a-long-password"); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	start := time.Now()
+	if _, err := HashPassword("baseline-password"); err != nil {
+		t.Fatalf("baseline hash: %v", err)
+	}
+	oneHash := time.Since(start)
+
+	const n = 20
+	start = time.Now()
+	for i := 0; i < n; i++ {
+		if _, _, err := svc.Setup(ctx, "intruder", "another-long-pass"); !errors.Is(err, ErrSetupDone) {
+			t.Fatalf("setup after done: %v", err)
+		}
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 2*oneHash {
+		t.Fatalf("%d rejected setups took %v, one hash takes %v: setup is hashing before checking state", n, elapsed, oneHash)
+	}
+}
+
+func TestSetupConcurrentOnlyOneSucceeds(t *testing.T) {
+	svc := newService(t)
+	ctx := context.Background()
+
+	const n = 10
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, err := svc.Setup(ctx, "admin", "a-long-password")
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	var ok, done int
+	for err := range errs {
+		switch {
+		case err == nil:
+			ok++
+		case errors.Is(err, ErrSetupDone):
+			done++
+		default:
+			t.Errorf("unexpected error: %v", err)
+		}
+	}
+	if ok != 1 || done != n-1 {
+		t.Fatalf("got %d successes and %d ErrSetupDone, want 1 and %d", ok, done, n-1)
+	}
+	if c, err := svc.store.CountUsers(ctx); err != nil || c != 1 {
+		t.Fatalf("users: %d %v, want 1", c, err)
+	}
+}
+
 func TestLoginRateLimitHoldsUnderConcurrency(t *testing.T) {
 	svc := newService(t) // limiter max=3
 	ctx := context.Background()
