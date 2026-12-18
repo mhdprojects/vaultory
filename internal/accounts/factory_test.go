@@ -1,0 +1,71 @@
+package accounts
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"vaultory/internal/storage"
+)
+
+func raw(s string) json.RawMessage { return json.RawMessage(s) }
+
+func TestFactoryBuildsLocal(t *testing.T) {
+	f := NewFactory()
+	base := strings.ReplaceAll(t.TempDir(), `\`, `/`)
+	p, err := f.Build(context.Background(), Account{Provider: ProviderLocal, Config: raw(`{"base_path":"` + base + `"}`)})
+	if err != nil || p == nil {
+		t.Fatalf("build: %v", err)
+	}
+}
+
+func TestFactoryRejectsUnknownFieldsAndProviders(t *testing.T) {
+	f := NewFactory()
+	if _, err := f.Build(context.Background(), Account{Provider: ProviderLocal, Config: raw(`{"base_path":"/x","bogus":1}`)}); err == nil {
+		t.Error("unknown config field must be rejected")
+	}
+	if _, err := f.Build(context.Background(), Account{Provider: ProviderLocal, Config: raw(`not json`)}); err == nil {
+		t.Error("invalid json must be rejected")
+	}
+	if _, err := f.Build(context.Background(), Account{Provider: "dropbox", Config: raw(`{}`)}); err == nil {
+		t.Error("unknown provider must be rejected")
+	}
+}
+
+func TestFactoryRejectsTrailingDataAndNilOnError(t *testing.T) {
+	f := NewFactory()
+	base := strings.ReplaceAll(t.TempDir(), `\`, `/`)
+	if _, err := f.Build(context.Background(), Account{Provider: ProviderLocal, Config: raw(`{"base_path":"` + base + `"} {"x":1}`)}); err == nil {
+		t.Error("trailing data must be rejected")
+	}
+	p, err := f.Build(context.Background(), Account{Provider: ProviderLocal, Config: raw(`{"base_path":"relative/path"}`)})
+	if err == nil {
+		t.Fatal("relative base_path must be rejected")
+	}
+	if p != nil {
+		t.Error("provider must be a nil interface on error")
+	}
+}
+
+func TestProviderValid(t *testing.T) {
+	for _, p := range []Provider{ProviderLocal, ProviderFTP, ProviderSFTP, ProviderGDrive, ProviderS3, ProviderR2} {
+		if !p.Valid() {
+			t.Errorf("%s must be valid", p)
+		}
+	}
+	if Provider("x").Valid() {
+		t.Error("x must be invalid")
+	}
+}
+
+func TestPublicHidesSecrets(t *testing.T) {
+	a := Account{ID: "1", Name: "n", Provider: ProviderS3, Config: raw(`{}`), Secrets: storage.Secrets{AccessKey: "AK", SecretKey: "SK"}}
+	b, _ := json.Marshal(a.Public())
+	if strings.Contains(string(b), `"AK"`) || strings.Contains(string(b), `"SK"`) {
+		t.Fatalf("secret leaked: %s", b)
+	}
+	if !strings.Contains(string(b), `"access_key":true`) {
+		t.Fatalf("secrets_set flags missing: %s", b)
+	}
+}
