@@ -173,7 +173,8 @@ func (r *Runner) Run(ctx context.Context, e executions.Execution) {
 	}
 
 	r.upload(ctx, e, art, logf)
-	if ctx.Err() != nil {
+	// Pembatalan yang datang setelah semua destinasi selesai tidak membatalkan hasilnya.
+	if ctx.Err() != nil && r.hasUnfinished(fctx, e.ID) {
 		r.abort(ctx, e, art, ctx.Err(), e.FilesCount, e.BytesProcessed)
 		return
 	}
@@ -262,9 +263,12 @@ func (r *Runner) healthGate(ctx context.Context, job jobs.Job, target domain.DBT
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	res := r.d.Checker.Check(cctx, target)
-	if changed, err := r.d.Health.Save(context.WithoutCancel(ctx), job.ConnectionID, res); err == nil && changed {
-		r.d.Events.Publish(events.Event{Type: "health.changed", Data: map[string]any{
-			"connection_id": job.ConnectionID, "status": res.Status, "message": res.Message}})
+	// Pemeriksaan yang terputus karena pembatalan bukan pengamatan nyata: jangan dicatat/dipublikasikan.
+	if ctx.Err() == nil {
+		if changed, err := r.d.Health.Save(context.WithoutCancel(ctx), job.ConnectionID, res); err == nil && changed {
+			r.d.Events.Publish(events.Event{Type: "health.changed", Data: map[string]any{
+				"connection_id": job.ConnectionID, "status": res.Status, "message": res.Message}})
+		}
 	}
 	switch res.Status {
 	case domain.Unhealthy:
@@ -301,10 +305,30 @@ func (r *Runner) skipUnfinished(ctx context.Context, execID, reason string) {
 		return
 	}
 	for _, d := range dests {
-		if d.Status == domain.DestPending || d.Status == domain.DestUploading || (d.Status == domain.DestFailed && d.NextRetryAt != nil) {
+		if unfinished(d) {
 			r.d.Exec.MarkDestSkipped(ctx, d.ID, reason)
 		}
 	}
+}
+
+// unfinished: destinasi masih punya pekerjaan (belum mulai, sedang diunggah, atau menunggu retry).
+func unfinished(d executions.Destination) bool {
+	return d.Status == domain.DestPending || d.Status == domain.DestUploading || (d.Status == domain.DestFailed && d.NextRetryAt != nil)
+}
+
+// hasUnfinished melaporkan apakah eksekusi masih punya destinasi yang belum selesai. Bila destinasi tidak
+// bisa dibaca, dianggap masih ada (aman: eksekusi diperlakukan sebagai terputus).
+func (r *Runner) hasUnfinished(ctx context.Context, execID string) bool {
+	dests, err := r.d.Exec.Destinations(ctx, execID)
+	if err != nil {
+		return true
+	}
+	for _, d := range dests {
+		if unfinished(d) {
+			return true
+		}
+	}
+	return false
 }
 
 // cleanStaging menghapus folder artifact eksekusi, hanya bila berada di bawah StagingDir.

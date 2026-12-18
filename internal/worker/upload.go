@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -32,6 +33,8 @@ func (c *countingReader) Read(p []byte) (int, error) {
 
 // upload mengunggah ke semua destinasi yang belum selesai, mengulang yang gagal sesuai jadwal backoff,
 // sampai tidak ada lagi pekerjaan atau ctx dibatalkan. Tiap destinasi independen.
+// Bila status destinasi tidak bisa disimpan, upload berhenti agar tidak berputar/mengunggah ulang tanpa batas;
+// destinasi yang belum selesai lalu dihitung gagal oleh conclude dan staging dipertahankan untuk retry manual.
 func (r *Runner) upload(ctx context.Context, e executions.Execution, art *executions.Artifact, logf logFunc) {
 	fctx := context.WithoutCancel(ctx)
 	r.setStage(fctx, e, domain.StageUploading)
@@ -61,7 +64,11 @@ func (r *Runner) upload(ctx context.Context, e executions.Execution, art *execut
 			}
 		}
 		if len(due) > 0 {
-			r.uploadBatch(ctx, e, due, art, logf)
+			if !r.uploadBatch(ctx, e, due, art, logf) {
+				logf("error", domain.StageUploading, "cannot record upload state; stopping")
+				slog.Error("cannot record upload state; stopping", "execution", e.ID)
+				return
+			}
 			continue
 		}
 		if wake == nil {
@@ -76,19 +83,24 @@ func (r *Runner) upload(ctx context.Context, e executions.Execution, art *execut
 	}
 }
 
-func (r *Runner) uploadBatch(ctx context.Context, e executions.Execution, due []executions.Destination, art *executions.Artifact, logf logFunc) {
+// uploadBatch mengunggah destinasi due secara paralel. false bila ada status destinasi yang gagal disimpan.
+func (r *Runner) uploadBatch(ctx context.Context, e executions.Execution, due []executions.Destination, art *executions.Artifact, logf logFunc) bool {
 	sem := make(chan struct{}, maxParallelUploads)
 	var wg sync.WaitGroup
+	var lost atomic.Bool
 	for _, d := range due {
 		sem <- struct{}{}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			r.uploadOne(ctx, e, d, art, logf)
+			if !r.uploadOne(ctx, e, d, art, logf) {
+				lost.Store(true)
+			}
 		}()
 	}
 	wg.Wait()
+	return !lost.Load()
 }
 
 func (r *Runner) emitDest(e executions.Execution, d executions.Destination, status domain.DestStatus, bytes int64) {
@@ -96,11 +108,13 @@ func (r *Runner) emitDest(e executions.Execution, d executions.Destination, stat
 		"execution_id": e.ID, "id": d.ID, "account_id": d.AccountID, "status": status, "bytes_uploaded": bytes}})
 }
 
-func (r *Runner) uploadOne(ctx context.Context, e executions.Execution, d executions.Destination, art *executions.Artifact, logf logFunc) {
+// uploadOne melakukan satu percobaan upload ke d. false bila status destinasi tidak bisa disimpan
+// (MarkDestUploading/MarkDestSucceeded/MarkDestFailed gagal).
+func (r *Runner) uploadOne(ctx context.Context, e executions.Execution, d executions.Destination, art *executions.Artifact, logf logFunc) bool {
 	fctx := context.WithoutCancel(ctx)
 	if err := r.d.Exec.MarkDestUploading(fctx, d.ID); err != nil {
 		logf("error", domain.StageUploading, "cannot start upload to "+d.AccountName+": "+err.Error())
-		return
+		return false
 	}
 	attempt := d.Attempts + 1
 	r.emitDest(e, d, domain.DestUploading, 0)
@@ -108,13 +122,16 @@ func (r *Runner) uploadOne(ctx context.Context, e executions.Execution, d execut
 
 	err := r.transfer(ctx, e, d, art)
 	if err == nil {
-		r.d.Exec.MarkDestSucceeded(fctx, d.ID, art.SizeBytes)
+		if serr := r.d.Exec.MarkDestSucceeded(fctx, d.ID, art.SizeBytes); serr != nil {
+			logf("error", domain.StageUploading, fmt.Sprintf("uploaded to %s but cannot record it: %v", d.AccountName, serr))
+			return false
+		}
 		logf("info", domain.StageUploading, "uploaded to "+d.AccountName)
 		r.emitDest(e, d, domain.DestSucceeded, art.SizeBytes)
-		return
+		return true
 	}
 	if ctx.Err() != nil {
-		return // dibatalkan: status diurus oleh abort()
+		return true // dibatalkan: status diurus oleh abort()
 	}
 	var next *time.Time
 	if attempt <= r.d.Cfg.RetryAttempts {
@@ -123,13 +140,17 @@ func (r *Runner) uploadOne(ctx context.Context, e executions.Execution, d execut
 		t := r.d.Now().Add(delay)
 		next = &t
 	}
-	r.d.Exec.MarkDestFailed(fctx, d.ID, err.Error(), next)
+	if serr := r.d.Exec.MarkDestFailed(fctx, d.ID, err.Error(), next); serr != nil {
+		logf("error", domain.StageUploading, fmt.Sprintf("upload to %s failed: %v; cannot record the failure: %v", d.AccountName, err, serr))
+		return false
+	}
 	if next != nil {
 		logf("warn", domain.StageUploading, fmt.Sprintf("upload to %s failed: %v (will retry)", d.AccountName, err))
 	} else {
 		logf("error", domain.StageUploading, fmt.Sprintf("upload to %s failed: %v", d.AccountName, err))
 	}
 	r.emitDest(e, d, domain.DestFailed, 0)
+	return true
 }
 
 // transfer mengunggah file staging ke satu destinasi lalu memverifikasi ukuran di sisi remote.

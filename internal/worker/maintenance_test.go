@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,4 +152,11 @@ func TestMaintenanceRunOnceCallsAllTasks(t *testing.T) {
 	if sw.n != 1 || purged != 1 || pruned != 1 {
 		t.Fatalf("sweep=%d sessions=%d health=%d", sw.n, purged, pruned)
 	}
+}
+
+func TestMaintenanceRunOnceWithoutLoggerDoesNotPanic(t *testing.T) {
+	store, _ := poolStore(t)
+	m := &Maintenance{Exec: store, StagingDir: t.TempDir(),
+		PurgeSessions: func(ctx context.Context) error { return errors.New("sessions unavailable") }}
+	m.RunOnce(context.Background())
 }

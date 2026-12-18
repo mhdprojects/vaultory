@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"vaultory/internal/domain"
 )
@@ -242,5 +243,94 @@ func TestShutdownMarksInterruptedAndKeepsStagingForResume(t *testing.T) {
 	e.r.Run(ctx, *c)
 	if got := e.status(t, x.ID); got.Status != domain.StatusSucceeded || e.fb.fCalls != 1 {
 		t.Fatalf("%+v builderCalls=%d", got, e.fb.fCalls)
+	}
+}
+
+// failDestWrites memasang trigger SQLite yang membuat setiap perpindahan destinasi ke status tertentu gagal,
+// meniru penulisan state yang gagal terus-menerus (mis. disk penuh). Mengembalikan fungsi untuk melepasnya.
+func failDestWrites(t *testing.T, e *env, status string) func() {
+	t.Helper()
+	name := "fail_dest_" + status
+	if _, err := e.db.Exec(`CREATE TRIGGER ` + name + ` BEFORE UPDATE OF status ON execution_destinations
+		WHEN NEW.status = '` + status + `' BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if _, err := e.db.Exec(`DROP TRIGGER ` + name); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestUploadStopsWhenDestinationStateCannotBeRecorded(t *testing.T) {
+	cases := []struct {
+		name       string
+		failStatus string
+		provFails  bool
+		maxUploads int
+	}{
+		{"mark uploading fails", "uploading", false, 0},
+		{"mark succeeded fails", "succeeded", false, 1},
+		{"mark failed fails", "failed", true, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, 3)
+			ctx := context.Background()
+			if tc.provFails {
+				e.fac.fail[e.acc[0].ID] = errors.New("down")
+			}
+			job := e.filesJob(t, "Docs", e.acc[0])
+			x := e.claim(t, job.ID)
+			release := failDestWrites(t, e, tc.failStatus)
+
+			done := make(chan struct{})
+			go func() { e.r.Run(ctx, x); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				e.fac.mu.Lock()
+				n := e.fac.uploads[e.acc[0].ID]
+				e.fac.mu.Unlock()
+				t.Fatalf("Run did not terminate; uploads so far = %d", n)
+			}
+
+			e.fac.mu.Lock()
+			uploads := e.fac.uploads[e.acc[0].ID]
+			e.fac.mu.Unlock()
+			if uploads > tc.maxUploads {
+				t.Fatalf("uploads = %d, want at most %d", uploads, tc.maxUploads)
+			}
+			got := e.status(t, x.ID)
+			if got.Status != domain.StatusFailed && got.Status != domain.StatusPartial {
+				t.Fatalf("%+v", got)
+			}
+			art, _ := e.exec.ArtifactFor(ctx, x.ID)
+			if art == nil || !art.Staged || !fileExists(art.StagingPath) {
+				t.Fatalf("artifact must stay staged: %+v", art)
+			}
+			logs, _ := e.exec.Logs(ctx, x.ID, 0, 500)
+			found := false
+			for _, l := range logs {
+				if strings.Contains(l.Message, "cannot record upload state; stopping") {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("expected 'cannot record upload state; stopping' in execution log")
+			}
+
+			// setelah masalah penyimpanan teratasi, retry manual tetap bisa menyelesaikan upload
+			release()
+			delete(e.fac.fail, e.acc[0].ID)
+			if err := e.exec.Requeue(ctx, x.ID); err != nil {
+				t.Fatal(err)
+			}
+			c, _ := e.exec.Claim(ctx)
+			e.r.Run(ctx, *c)
+			if got := e.status(t, x.ID); got.Status != domain.StatusSucceeded {
+				t.Fatalf("after retry: %+v", got)
+			}
+		})
 	}
 }

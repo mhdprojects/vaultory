@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -100,13 +101,17 @@ func (f *fakeBuilder) Files(ctx context.Context, j pipeline.FilesJob) (pipeline.
 }
 
 type fakeHealth struct {
-	res   domain.HealthResult
-	calls int
-	saved []domain.HealthStatus
+	res     domain.HealthResult
+	calls   int
+	saved   []domain.HealthStatus
+	onCheck func() // hook test: dipanggil di dalam Check
 }
 
 func (h *fakeHealth) Check(ctx context.Context, t domain.DBTarget) domain.HealthResult {
 	h.calls++
+	if h.onCheck != nil {
+		h.onCheck()
+	}
 	return h.res
 }
 func (h *fakeHealth) Save(ctx context.Context, id string, r domain.HealthResult) (bool, error) {
@@ -122,14 +127,31 @@ func (r *fakeRetention) Apply(ctx context.Context, jobID string) (retention.Resu
 }
 
 type recPublisher struct {
-	mu     sync.Mutex
-	events []events.Event
+	mu        sync.Mutex
+	events    []events.Event
+	onPublish func(events.Event) // hook test: dipanggil setelah event dicatat
 }
 
 func (p *recPublisher) Publish(e events.Event) {
 	p.mu.Lock()
 	p.events = append(p.events, e)
+	hook := p.onPublish
 	p.mu.Unlock()
+	if hook != nil {
+		hook(e)
+	}
+}
+
+func (p *recPublisher) count(typ string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, e := range p.events {
+		if e.Type == typ {
+			n++
+		}
+	}
+	return n
 }
 
 // wrapProv membungkus provider lokal agar upload bisa digagalkan/diblokir/dihitung per akun.
@@ -175,6 +197,7 @@ func (f *flakyFactory) Build(ctx context.Context, a accounts.Account) (storage.P
 
 type env struct {
 	r         *Runner
+	db        *sql.DB
 	exec      *executions.Store
 	jobs      *jobs.Store
 	accs      *accounts.Store
@@ -197,6 +220,7 @@ func newEnv(t *testing.T, retry int) *env {
 	db := dbtest.New(t)
 	box, _ := secret.NewBox(bytes.Repeat([]byte{5}, 32))
 	e := &env{
+		db:   db,
 		exec: executions.NewStore(db), jobs: jobs.NewStore(db), accs: accounts.NewStore(db, box),
 		conns: connections.NewStore(db, box), staging: t.TempDir(),
 		hc: &fakeHealth{res: domain.HealthResult{Status: domain.Healthy}}, ret: &fakeRetention{}, pub: &recPublisher{},
@@ -446,6 +470,55 @@ func TestMissingJobFails(t *testing.T) {
 	x.JobID = "does-not-exist"
 	e.r.Run(context.Background(), x)
 	if got := e.status(t, x.ID); got.Status != domain.StatusFailed || !strings.Contains(got.Error, "job unavailable") {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestCancelAfterAllDestinationsFinishedConcludesNormally(t *testing.T) {
+	e := newEnv(t, 0)
+	ctx := context.Background()
+	job := e.filesJob(t, "Docs", e.acc[0])
+	x := e.claim(t, job.ID)
+
+	rctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	// batalkan tepat setelah destinasi terakhir tercatat berhasil, sebelum Run menentukan status akhir
+	e.pub.onPublish = func(ev events.Event) {
+		if m, _ := ev.Data.(map[string]any); ev.Type == "destination.updated" && m["status"] == domain.DestSucceeded {
+			cancel(ErrCancelled)
+		}
+	}
+	e.r.Run(rctx, x)
+
+	if got := e.status(t, x.ID); got.Status != domain.StatusSucceeded {
+		t.Fatalf("%+v", got)
+	}
+	if len(e.ret.calls) != 1 {
+		t.Fatalf("retention must run after success: %v", e.ret.calls)
+	}
+}
+
+func TestHealthGateDoesNotRecordCancelledCheck(t *testing.T) {
+	e := newEnv(t, 0)
+	ctx := context.Background()
+	conn, _ := e.conns.Create(ctx, connections.Input{Name: "pg", Type: domain.Postgres, Host: "h", Username: "u", Password: "pw", Database: "d"})
+	job, _ := e.jobs.Create(ctx, jobs.Input{Name: "PG", Type: jobs.TypeDatabase, ConnectionID: conn.ID,
+		Destinations: []jobs.Destination{{AccountID: e.acc[0].ID}}})
+	x := e.claim(t, job.ID)
+
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	e.hc.res = domain.HealthResult{Status: domain.Unhealthy, Message: "context canceled"}
+	e.hc.onCheck = cancel // pemeriksaan terputus oleh shutdown
+	e.r.Run(rctx, x)
+
+	if len(e.hc.saved) != 0 {
+		t.Fatalf("cancelled health check must not be recorded, saved=%v", e.hc.saved)
+	}
+	if n := e.pub.count("health.changed"); n != 0 {
+		t.Fatalf("health.changed published %d times", n)
+	}
+	if got := e.status(t, x.ID); got.Status != domain.StatusInterrupted {
 		t.Fatalf("%+v", got)
 	}
 }

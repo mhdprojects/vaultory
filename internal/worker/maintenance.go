@@ -81,6 +81,10 @@ type Maintenance struct {
 }
 
 func (m *Maintenance) RunOnce(ctx context.Context) {
+	log := m.Log
+	if log == nil {
+		log = slog.Default()
+	}
 	maxAge := m.StagingMaxAge
 	if maxAge == 0 {
 		maxAge = 7 * 24 * time.Hour
@@ -89,26 +93,26 @@ func (m *Maintenance) RunOnce(ctx context.Context) {
 	if now == nil {
 		now = time.Now
 	}
-	if n, err := PurgeStaging(ctx, m.Exec, m.StagingDir, maxAge, now(), m.Log); err != nil {
-		m.Log.Error("purge staging", "error", err)
+	if n, err := PurgeStaging(ctx, m.Exec, m.StagingDir, maxAge, now(), log); err != nil {
+		log.Error("purge staging", "error", err)
 	} else if n > 0 {
-		m.Log.Info("staging purged", "artifacts", n)
+		log.Info("staging purged", "artifacts", n)
 	}
 	if m.Retention != nil {
 		if n, err := m.Retention.Sweep(ctx); err != nil {
-			m.Log.Error("retention sweep", "error", err)
+			log.Error("retention sweep", "error", err)
 		} else if n > 0 {
-			m.Log.Info("retention sweep", "deleted", n)
+			log.Info("retention sweep", "deleted", n)
 		}
 	}
 	if m.PurgeSessions != nil {
 		if err := m.PurgeSessions(ctx); err != nil {
-			m.Log.Error("purge sessions", "error", err)
+			log.Error("purge sessions", "error", err)
 		}
 	}
 	if m.PruneHealth != nil {
 		if err := m.PruneHealth(ctx); err != nil {
-			m.Log.Error("prune health history", "error", err)
+			log.Error("prune health history", "error", err)
 		}
 	}
 }

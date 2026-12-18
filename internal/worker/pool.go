@@ -134,7 +134,9 @@ func (p *Pool) run(ctx, ectx context.Context, cancel context.CancelCauseFunc, e 
 	defer func() {
 		if r := recover(); r != nil {
 			p.log.Error("execution panicked", "execution", e.ID, "panic", r)
-			p.store.Finish(context.WithoutCancel(ctx), e.ID, domain.StatusFailed, "internal error", 0, 0)
+			if err := p.store.Finish(context.WithoutCancel(ctx), e.ID, domain.StatusFailed, "internal error", e.FilesCount, e.BytesProcessed); err != nil {
+				p.log.Error("cannot record panicked execution as failed", "execution", e.ID, "error", err)
+			}
 		}
 	}()
 	p.runner.Run(ectx, e)
