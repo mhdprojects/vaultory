@@ -19,6 +19,7 @@ const (
 	saltLen      = 16
 )
 
+// HashPassword returns an argon2id encoded hash of password using a fresh random salt.
 func HashPassword(password string) (string, error) {
 	salt := make([]byte, saltLen)
 	if _, err := rand.Read(salt); err != nil {
@@ -29,6 +30,7 @@ func HashPassword(password string) (string, error) {
 		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
+// VerifyPassword reports whether password matches the encoded argon2id hash, rejecting malformed or unsafe parameters.
 func VerifyPassword(password, encoded string) (bool, error) {
 	parts := strings.Split(encoded, "$")
 	if len(parts) != 6 || parts[1] != "argon2id" {
@@ -51,6 +53,12 @@ func VerifyPassword(password, encoded string) (bool, error) {
 	want, err := base64.RawStdEncoding.DecodeString(parts[5])
 	if err != nil || len(want) == 0 {
 		return false, errors.New("auth: bad hash")
+	}
+	if t < 1 || t > 10 || p < 1 || p > 16 || m < 8*uint32(p) || m > 1<<20 {
+		return false, errors.New("auth: hash parameters out of range")
+	}
+	if len(salt) < 8 || len(salt) > 64 || len(want) > 64 {
+		return false, errors.New("auth: hash salt or key length out of range")
 	}
 	got := argon2.IDKey([]byte(password), salt, t, m, p, uint32(len(want)))
 	return subtle.ConstantTimeCompare(got, want) == 1, nil
