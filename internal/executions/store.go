@@ -276,6 +276,7 @@ func (s *Store) CancelQueued(ctx context.Context, id string) (bool, error) {
 }
 
 // Requeue (retry upload): partial/failed/interrupted → queued, dengan syarat artifact masih ada di staging.
+// Bila job tidak mengizinkan overlap dan ada eksekusi lain (queued/running) dari job yang sama → ErrOverlap.
 // Destinasi failed/skipped/uploading dikembalikan ke pending dengan attempts direset. Atomik dengan guard status.
 func (s *Store) Requeue(ctx context.Context, id string) error {
 	return s.withWriteTx(ctx, func(c *sql.Conn) error {
@@ -285,6 +286,22 @@ func (s *Store) Requeue(ctx context.Context, id string) error {
 		}
 		if !domain.CanTransition(cur, domain.StatusQueued) {
 			return ErrInvalidTransition
+		}
+		var jobID string
+		var allowOverlap int
+		if err := c.QueryRowContext(ctx,
+			`SELECT e.job_id, j.allow_overlap FROM backup_executions e JOIN backup_jobs j ON j.id = e.job_id WHERE e.id = ?`, id).Scan(&jobID, &allowOverlap); err != nil {
+			return err
+		}
+		if allowOverlap == 0 {
+			var active int
+			if err := c.QueryRowContext(ctx,
+				`SELECT count(*) FROM backup_executions WHERE job_id = ? AND id <> ? AND status IN ('queued','running')`, jobID, id).Scan(&active); err != nil {
+				return err
+			}
+			if active > 0 {
+				return ErrOverlap
+			}
 		}
 		var staged int
 		if err := c.QueryRowContext(ctx,
@@ -373,7 +390,22 @@ func (s *Store) List(ctx context.Context, f Filter) ([]Execution, error) {
 	}
 	q += " ORDER BY e.queued_at DESC, e.rowid DESC LIMIT ?"
 	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	// Pemeriksaan BeforeID dan query halaman berada dalam satu snapshot baca.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if f.BeforeID != "" {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM backup_executions WHERE id = ?`, f.BeforeID).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("%w: before_id", ErrInvalidInput)
+		}
+	}
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
