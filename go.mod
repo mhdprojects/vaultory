@@ -12,6 +12,7 @@ require (
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jlaffaye/ftp v0.2.4
 	github.com/pkg/sftp v1.13.13
 	golang.org/x/crypto v0.55.0
 	gopkg.in/yaml.v3 v3.0.1

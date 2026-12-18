@@ -99,3 +99,21 @@ func TestFactoryBuildsSFTP(t *testing.T) {
 		t.Fatal("unknown field must be rejected")
 	}
 }
+
+func TestFactoryBuildsFTP(t *testing.T) {
+	f := NewFactory()
+	acc := Account{Provider: ProviderFTP, Config: raw(`{"host":"ftp.example.com","port":21,"username":"u","remote_dir":"/b","tls_mode":"explicit"}`), Secrets: storage.Secrets{Password: "x"}}
+	p, err := f.Build(context.Background(), acc)
+	if err != nil || p == nil {
+		t.Fatalf("build: %v", err)
+	}
+	acc.Config = raw(`{"host":"ftp.example.com","port":21,"username":"u","remote_dir":"/b","tls_mode":"explicit","tls_skip_verify":true}`)
+	if _, err := f.Build(context.Background(), acc); err == nil {
+		t.Error("unknown field must be rejected")
+	}
+	acc.Config = raw(`{"host":"ftp.example.com","port":21,"username":"u","remote_dir":"/b","tls_mode":"starttls"}`)
+	p, err = f.Build(context.Background(), acc)
+	if err == nil || p != nil {
+		t.Error("invalid config must return nil interface and error")
+	}
+}
