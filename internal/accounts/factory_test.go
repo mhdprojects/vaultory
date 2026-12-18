@@ -83,3 +83,19 @@ func TestFactoryBuildsS3AndR2(t *testing.T) {
 		t.Fatal("s3 without keys must fail")
 	}
 }
+
+func TestFactoryBuildsSFTP(t *testing.T) {
+	f := NewFactory()
+	cfg := `{"host":"h","port":22,"username":"u","remote_dir":"/b","auth":"password","host_key_fingerprint":"SHA256:x"}`
+	p, err := f.Build(context.Background(), Account{Provider: ProviderSFTP, Config: raw(cfg), Secrets: storage.Secrets{Password: "pw"}})
+	if err != nil || p == nil {
+		t.Fatalf("sftp: %v", err)
+	}
+	p, err = f.Build(context.Background(), Account{Provider: ProviderSFTP, Config: raw(cfg)})
+	if err == nil || p != nil {
+		t.Fatal("sftp without password must fail with nil provider")
+	}
+	if _, err := f.Build(context.Background(), Account{Provider: ProviderSFTP, Config: raw(`{"host":"h","bogus":1}`), Secrets: storage.Secrets{Password: "pw"}}); err == nil {
+		t.Fatal("unknown field must be rejected")
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"vaultory/internal/storage"
 	"vaultory/internal/storage/local"
 	"vaultory/internal/storage/objstore"
+	"vaultory/internal/storage/sftp"
 )
 
 // ProviderFactory dipakai worker/retention untuk mendapatkan provider dari sebuah akun.
@@ -67,6 +68,16 @@ func (Factory) Build(ctx context.Context, a Account) (storage.Provider, error) {
 			return nil, err
 		}
 		p, err := objstore.NewR2(c, a.Secrets)
+		if err != nil {
+			return nil, err
+		}
+		return p, nil
+	case ProviderSFTP:
+		var c sftp.Config
+		if err := strictDecode(a.Config, &c); err != nil {
+			return nil, err
+		}
+		p, err := sftp.New(c, a.Secrets)
 		if err != nil {
 			return nil, err
 		}
