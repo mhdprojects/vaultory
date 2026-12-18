@@ -207,3 +207,15 @@ func TestCheckMySQLAndMariaDB(t *testing.T) {
 		t.Fatalf("mariadb vs mysql: %+v", r)
 	}
 }
+
+func TestCheckRejectsUnknownTLSMode(t *testing.T) {
+	called := false
+	d := deps{}.toDeps()
+	d.Resolve = func(dir, name string) (string, error) { called = true; return "", nil }
+	tg := target()
+	tg.TLSMode = "verify-ca"
+	r := NewChecker(d).Check(context.Background(), tg)
+	if r.Status != domain.Unhealthy || r.Message != `unsupported tls mode "verify-ca"` || called {
+		t.Fatalf("%+v called=%v", r, called)
+	}
+}

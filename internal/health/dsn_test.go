@@ -1,7 +1,9 @@
 package health
 
 import (
+	"context"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/go-sql-driver/mysql"
@@ -76,5 +78,64 @@ func TestServerVersionFlavor(t *testing.T) {
 	}
 	if _, err := serverVersion(domain.MySQL, "garbage", ""); err == nil {
 		t.Error("expected parse error")
+	}
+}
+
+func TestValidateTLSMode(t *testing.T) {
+	for _, m := range []string{"", "disable", "require", "verify-full"} {
+		if err := ValidateTLSMode(m); err != nil {
+			t.Errorf("%q: unexpected error %v", m, err)
+		}
+	}
+	for _, m := range []string{"verify-ca", "prefer", "bogus", "REQUIRE"} {
+		err := ValidateTLSMode(m)
+		if err == nil || !strings.Contains(err.Error(), "unsupported tls mode") || !strings.Contains(err.Error(), m) {
+			t.Errorf("%q: err = %v", m, err)
+		}
+	}
+}
+
+func TestRealPingRejectsUnknownTLSMode(t *testing.T) {
+	for _, typ := range []domain.DBType{domain.Postgres, domain.MySQL, domain.MariaDB} {
+		for _, m := range []string{"verify-ca", "prefer", "bogus"} {
+			_, _, err := realPing(context.Background(), domain.DBTarget{Type: typ, Host: "127.0.0.1", Port: 1, User: "u", Database: "d", TLSMode: m})
+			if err == nil || !strings.Contains(err.Error(), "unsupported tls mode") {
+				t.Errorf("%s/%s: err = %v", typ, m, err)
+			}
+		}
+	}
+}
+
+func TestMySQLDSNTLSMapping(t *testing.T) {
+	cases := map[string]string{"": "false", "disable": "false", "require": "skip-verify", "verify-full": "true"}
+	for mode, want := range cases {
+		cfg, err := mysql.ParseDSN(MySQLDSN(domain.DBTarget{Host: "h", Port: 3306, User: "u", Database: "d", TLSMode: mode}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := cfg.TLSConfig
+		if got != want {
+			t.Errorf("mode %q: tls = %q, want %q", mode, got, want)
+		}
+	}
+	// modus tak dikenal tidak boleh jatuh ke plaintext
+	cfg, _ := mysql.ParseDSN(MySQLDSN(domain.DBTarget{Host: "h", Port: 3306, User: "u", Database: "d", TLSMode: "verify-ca"}))
+	if cfg.TLSConfig == "false" || cfg.TLSConfig == "" {
+		t.Errorf("unknown mode fails open: %q", cfg.TLSConfig)
+	}
+}
+
+func TestDSNBracketedIPv6Host(t *testing.T) {
+	cases := map[string]string{"[::1]": "[::1]:5432", "::1": "[::1]:5432", "127.0.0.1": "127.0.0.1:5432"}
+	for host, want := range cases {
+		tg := domain.DBTarget{Host: host, Port: 5432, User: "u", Database: "d"}
+		u, err := url.Parse(PostgresDSN(tg))
+		if err != nil || u.Host != want {
+			t.Errorf("pg %q: host = %q err=%v, want %q", host, u.Host, err, want)
+		}
+		cfg, err := mysql.ParseDSN(MySQLDSN(tg))
+		if err != nil || cfg.Addr != want {
+			t.Errorf("mysql %q: addr = %q err=%v, want %q", host, cfg.Addr, err, want)
+		}
 	}
 }

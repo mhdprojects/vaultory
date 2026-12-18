@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net"
 	"net/url"
 	"strconv"
@@ -16,7 +17,22 @@ import (
 	"vaultory/internal/domain"
 )
 
-const pingTimeout = 15 * time.Second
+// connectTimeout adalah satu-satunya batas waktu koneksi/ping (dipakai Check, connect_timeout, dan timeout MySQL).
+const connectTimeout = 10 * time.Second
+
+// ValidateTLSMode menerima himpunan mode yang sama dengan dump.validate.
+func ValidateTLSMode(mode string) error {
+	switch mode {
+	case "", "disable", "require", "verify-full":
+		return nil
+	}
+	return fmt.Errorf("unsupported tls mode %q", mode)
+}
+
+// dialHost membuang kurung siku IPv6 agar JoinHostPort tidak menggandakannya.
+func dialHost(h string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+}
 
 func sslMode(mode string) string {
 	if mode == "" {
@@ -30,12 +46,12 @@ func PostgresDSN(t domain.DBTarget) string {
 	u := url.URL{
 		Scheme: "postgres",
 		User:   url.UserPassword(t.User, t.Password),
-		Host:   net.JoinHostPort(t.Host, strconv.Itoa(t.Port)),
+		Host:   net.JoinHostPort(dialHost(t.Host), strconv.Itoa(t.Port)),
 		Path:   "/" + t.Database,
 	}
 	q := url.Values{}
 	q.Set("sslmode", sslMode(t.TLSMode))
-	q.Set("connect_timeout", "10")
+	q.Set("connect_timeout", strconv.Itoa(int(connectTimeout.Seconds())))
 	u.RawQuery = q.Encode()
 	return u.String()
 }
@@ -46,17 +62,19 @@ func MySQLDSN(t domain.DBTarget) string {
 	cfg.User = t.User
 	cfg.Passwd = t.Password
 	cfg.Net = "tcp"
-	cfg.Addr = net.JoinHostPort(t.Host, strconv.Itoa(t.Port))
+	cfg.Addr = net.JoinHostPort(dialHost(t.Host), strconv.Itoa(t.Port))
 	cfg.DBName = t.Database
-	cfg.Timeout = 10 * time.Second
-	cfg.ReadTimeout = 10 * time.Second
+	cfg.Timeout = connectTimeout
+	cfg.ReadTimeout = connectTimeout
 	switch t.TLSMode {
 	case "require":
 		cfg.TLSConfig = "skip-verify"
 	case "verify-full":
 		cfg.TLSConfig = "true"
-	default:
+	case "", "disable":
 		cfg.TLSConfig = "false"
+	default: // gagal tertutup; mode tak dikenal ditolak oleh ValidateTLSMode
+		cfg.TLSConfig = "true"
 	}
 	return cfg.FormatDSN()
 }
@@ -82,6 +100,9 @@ func serverVersion(typ domain.DBType, raw, comment string) (tools.Version, error
 
 // realPing membuka koneksi, menjalankan query versi server, dan mengukur waktu total (koneksi + query).
 func realPing(ctx context.Context, t domain.DBTarget) (tools.Version, time.Duration, error) {
+	if err := ValidateTLSMode(t.TLSMode); err != nil {
+		return tools.Version{}, 0, err
+	}
 	var driver, dsn, query string
 	switch t.Type {
 	case domain.Postgres:
@@ -96,8 +117,6 @@ func realPing(ctx context.Context, t domain.DBTarget) (tools.Version, time.Durat
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 
-	ctx, cancel := context.WithTimeout(ctx, pingTimeout)
-	defer cancel()
 	start := time.Now()
 	var raw, comment string
 	row := db.QueryRowContext(ctx, query)

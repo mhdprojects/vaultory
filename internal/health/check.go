@@ -23,7 +23,7 @@ func DefaultDeps() Deps {
 	return Deps{Resolve: tools.Resolve, ToolVersion: tools.DetectVersion, Ping: realPing}
 }
 
-const defaultPingTimeout = 10 * time.Second
+const defaultPingTimeout = connectTimeout
 
 type Checker struct {
 	deps        Deps
@@ -47,6 +47,9 @@ func redact(s, secret string) string {
 func (c *Checker) Check(ctx context.Context, t domain.DBTarget) domain.HealthResult {
 	if !t.Type.Valid() {
 		return domain.HealthResult{Status: domain.Unhealthy, Message: "unsupported database type"}
+	}
+	if err := ValidateTLSMode(t.TLSMode); err != nil {
+		return domain.HealthResult{Status: domain.Unhealthy, Message: err.Error()}
 	}
 	name := tools.DumpTool(t.Type)
 	path, err := c.deps.Resolve(t.ToolDir, name)
