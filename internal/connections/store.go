@@ -363,6 +363,9 @@ func (s *Store) Target(ctx context.Context, id string) (domain.DBTarget, error) 
 	return c.Target(), nil
 }
 
+// Store memenuhi health.Source (dipakai health.Monitor).
+var _ health.Source = (*Store)(nil)
+
 // ListMonitored mengembalikan koneksi dengan health check aktif; yang passwordnya tidak terbaca dilewati.
 func (s *Store) ListMonitored(ctx context.Context) ([]Monitored, error) {
 	all, err := s.List(ctx)

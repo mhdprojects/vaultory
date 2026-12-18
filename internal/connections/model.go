@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"vaultory/internal/domain"
+	"vaultory/internal/health"
 )
 
 var (
@@ -95,13 +96,9 @@ func TargetFromInput(in Input) domain.DBTarget {
 		Database: in.Database, TLSMode: in.TLSMode, ToolDir: in.ToolDir}
 }
 
-// Monitored dipakai health monitor.
-type Monitored struct {
-	ID       string
-	Name     string
-	Target   domain.DBTarget
-	Interval time.Duration
-}
+// Monitored dipakai health monitor. Alias dari health.Monitored (health tidak boleh mengimpor
+// connections karena connections mengimpor health) sehingga *Store memenuhi health.Source.
+type Monitored = health.Monitored
 
 type ValidationError struct{ Msg string }
 
