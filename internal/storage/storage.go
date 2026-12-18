@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"path"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var ErrNotFound = errors.New("storage: object not found")
@@ -40,6 +42,34 @@ type Secrets struct {
 }
 
 func (s Secrets) IsEmpty() bool { return s == Secrets{} }
+
+// redacted merender nama field dengan "[REDACTED]" bila terisi, "<empty>" bila kosong. Tidak pernah memuat nilai.
+func (s Secrets) redacted() string {
+	var b strings.Builder
+	b.WriteString("Secrets{")
+	for i, f := range []struct{ name, val string }{
+		{"Password", s.Password}, {"PrivateKey", s.PrivateKey}, {"Passphrase", s.Passphrase},
+		{"ClientSecret", s.ClientSecret}, {"RefreshToken", s.RefreshToken},
+		{"AccessKey", s.AccessKey}, {"SecretKey", s.SecretKey},
+	} {
+		if i > 0 {
+			b.WriteString(" ")
+		}
+		b.WriteString(f.name + ":")
+		if f.val != "" {
+			b.WriteString("[REDACTED]")
+		} else {
+			b.WriteString("<empty>")
+		}
+	}
+	b.WriteString("}")
+	return b.String()
+}
+
+// String, GoString, dan LogValue memastikan %v, %+v, %#v, dan slog tidak pernah mencetak rahasia.
+func (s Secrets) String() string       { return s.redacted() }
+func (s Secrets) GoString() string     { return s.redacted() }
+func (s Secrets) LogValue() slog.Value { return slog.StringValue(s.redacted()) }
 
 // Merge: field tak-kosong pada in menimpa; field kosong dipertahankan (dipakai saat update akun).
 func (s Secrets) Merge(in Secrets) Secrets {
@@ -88,14 +118,47 @@ func (e *HostKeyError) Error() string {
 	return fmt.Sprintf("host key not trusted yet: server presented %s", e.Fingerprint)
 }
 
-// CleanKey menolak key kosong, absolut, bertraversal, ber-backslash, atau tidak ter-normalisasi.
+// ErrInvalidKey dibungkus oleh semua error validasi key/prefix (errors.Is).
+var ErrInvalidKey = errors.New("storage: invalid key")
+
+const (
+	maxKeyLen     = 1024
+	maxSegmentLen = 255
+)
+
+// CleanKey menolak key kosong, absolut, bertraversal, ber-backslash, tidak ter-normalisasi,
+// mengandung karakter kontrol (byte < 0x20, 0x7f; termasuk CR/LF dan NUL), UTF-8 tidak valid,
+// lebih dari 1024 byte, atau segmen lebih dari 255 byte. Semua error membungkus ErrInvalidKey.
+//
+// Catatan keamanan: CleanKey sengaja tidak menolak ':' (mis. "dir/file:1.zip"). Provider yang
+// menulis ke filesystem lokal harus tambahan menolak ':' di Windows (drive letter / alternate
+// data stream) dan memverifikasi bahwa path hasil join tetap berada di dalam akar.
 func CleanKey(key string) (string, error) {
-	if key == "" || strings.ContainsAny(key, "\\\x00") {
-		return "", fmt.Errorf("invalid storage key %q", key)
+	if key == "" {
+		return "", fmt.Errorf("%w: empty", ErrInvalidKey)
+	}
+	if len(key) > maxKeyLen {
+		return "", fmt.Errorf("%w: longer than %d bytes", ErrInvalidKey, maxKeyLen)
+	}
+	if !utf8.ValidString(key) {
+		return "", fmt.Errorf("%w: not valid UTF-8", ErrInvalidKey)
+	}
+	for i := 0; i < len(key); i++ {
+		if c := key[i]; c < 0x20 || c == 0x7f {
+			return "", fmt.Errorf("%w: control character at offset %d", ErrInvalidKey, i)
+		}
+	}
+	if strings.Contains(key, "\\") {
+		return "", fmt.Errorf("%w: backslash not allowed", ErrInvalidKey)
 	}
 	clean := path.Clean(key)
 	if clean != key || clean == "." || clean == ".." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "../") {
-		return "", fmt.Errorf("invalid storage key %q", key)
+		return "", fmt.Errorf("%w: %q is not a clean relative path", ErrInvalidKey, key)
+	}
+	for _, seg := range strings.Split(clean, "/") {
+		if len(seg) > maxSegmentLen {
+			return "", fmt.Errorf("%w: segment longer than %d bytes", ErrInvalidKey, maxSegmentLen)
+		}
 	}
 	return clean, nil
 }
@@ -110,6 +173,7 @@ func CleanPrefix(prefix string) (string, error) {
 }
 
 // JoinKey menggabungkan bagian key, mengabaikan bagian kosong dan "/" di tepi.
+// Hasilnya belum divalidasi: pemanggil wajib menjalankan CleanKey pada hasilnya.
 func JoinKey(parts ...string) string {
 	var segs []string
 	for _, p := range parts {
