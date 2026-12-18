@@ -144,6 +144,89 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+func TestValidateDetectsCorruptedData(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "c.zip")
+	w, _ := Create(p, 0)
+	ew, _ := w.NewEntry("a.txt")
+	io.WriteString(ew, strings.Repeat("hello world ", 50))
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Validate(p); err != nil {
+		t.Fatalf("intact zip must validate: %v", err)
+	}
+	b, _ := os.ReadFile(p)
+	i := strings.Index(string(b), "hello world")
+	if i < 0 {
+		t.Fatal("data not found")
+	}
+	b[i+3] ^= 0xFF
+	os.WriteFile(p, b, 0o600)
+	if _, err := Validate(p); err == nil {
+		t.Fatal("corrupted entry data must fail Validate")
+	}
+}
+
+func TestCloseAfterAbortReturnsError(t *testing.T) {
+	final := filepath.Join(t.TempDir(), "x.zip")
+	w, _ := Create(final, 6)
+	w.Abort()
+	if err := w.Close(); err == nil {
+		t.Fatal("Close after Abort must fail")
+	}
+	if _, err := os.Stat(final); err == nil {
+		t.Fatal("final must not exist")
+	}
+}
+
+func TestCloseIsStickyAndAbortAfterCloseKeepsFile(t *testing.T) {
+	final := filepath.Join(t.TempDir(), "x.zip")
+	w, _ := Create(final, 6)
+	ew, _ := w.NewEntry("a")
+	io.WriteString(ew, "x")
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w.Abort()
+	if _, err := os.Stat(final); err != nil {
+		t.Fatalf("final must survive Abort after Close: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("second Close must repeat first result (nil): %v", err)
+	}
+}
+
+func TestRenameFailureRemovesPartial(t *testing.T) {
+	dir := t.TempDir()
+	final := filepath.Join(dir, "x.zip")
+	w, _ := Create(final, 6)
+	ew, _ := w.NewEntry("a")
+	io.WriteString(ew, "x")
+	// final is a non-empty directory, so rename must fail
+	os.MkdirAll(filepath.Join(final, "sub"), 0o700)
+	os.WriteFile(filepath.Join(final, "sub", "f"), []byte("x"), 0o600)
+	err := w.Close()
+	if err == nil {
+		t.Fatal("Close must fail when rename fails")
+	}
+	if _, serr := os.Stat(final + ".partial"); serr == nil {
+		t.Fatal("partial must be removed after rename failure")
+	}
+	if err2 := w.Close(); err2 == nil {
+		t.Fatal("repeated Close must return the first error")
+	}
+}
+
+func TestAddFileRejectsNonRegular(t *testing.T) {
+	dir := t.TempDir()
+	info, _ := os.Stat(dir)
+	w, _ := Create(filepath.Join(dir, "x.zip"), 6)
+	defer w.Abort()
+	if err := w.AddFile("d", dir, info); err == nil {
+		t.Fatal("directory must be rejected")
+	}
+}
+
 func TestSHA256File(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "abc")
 	os.WriteFile(p, []byte("abc"), 0o644)

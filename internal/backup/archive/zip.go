@@ -17,6 +17,8 @@ import (
 	"time"
 )
 
+// Writer menulis ZIP ke file .partial. Tidak aman dipakai dari banyak goroutine.
+// Setelah NewEntry/AddFile mengembalikan error, caller harus memanggil Abort.
 type Writer struct {
 	final, partial string
 	f              *os.File
@@ -24,6 +26,7 @@ type Writer struct {
 	method         uint16
 	files, bytes   int64
 	done           bool
+	closeErr       error
 }
 
 // Create membuat <path>.partial; file final baru muncul setelah Close berhasil.
@@ -109,6 +112,9 @@ func (w *Writer) AddFile(name, srcPath string, info fs.FileInfo) error {
 	if err := validateName(name); err != nil {
 		return err
 	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("archive: %q is not a regular file", srcPath)
+	}
 	hdr, err := zip.FileInfoHeader(info)
 	if err != nil {
 		return err
@@ -134,11 +140,17 @@ func (w *Writer) Files() int64 { return w.files }
 func (w *Writer) Bytes() int64 { return w.bytes }
 
 // Close menyelesaikan ZIP lalu me-rename .partial menjadi file final.
+// Pemanggilan berulang mengembalikan hasil Close pertama; setelah Abort selalu error.
 func (w *Writer) Close() error {
 	if w.done {
-		return nil
+		return w.closeErr
 	}
 	w.done = true
+	w.closeErr = w.finish()
+	return w.closeErr
+}
+
+func (w *Writer) finish() error {
 	if err := w.zw.Close(); err != nil {
 		w.f.Close()
 		os.Remove(w.partial)
@@ -153,21 +165,26 @@ func (w *Writer) Close() error {
 		os.Remove(w.partial)
 		return err
 	}
-	return os.Rename(w.partial, w.final)
+	if err := os.Rename(w.partial, w.final); err != nil {
+		os.Remove(w.partial)
+		return err
+	}
+	return nil
 }
 
-// Abort membuang hasil parsial. Aman dipanggil berulang.
+// Abort membuang hasil parsial. Aman dipanggil berulang; no-op setelah Close.
 func (w *Writer) Abort() {
 	if w.done {
 		return
 	}
 	w.done = true
+	w.closeErr = errors.New("archive: writer aborted")
 	w.zw.Close()
 	w.f.Close()
 	os.Remove(w.partial)
 }
 
-// Validate memastikan ZIP bisa dibuka, tidak kosong, dan semua nama entry aman. Mengembalikan jumlah entry.
+// Validate memastikan ZIP bisa dibuka, tidak kosong, nama entry aman, dan data setiap entry utuh (CRC/ukuran). Mengembalikan jumlah entry.
 func Validate(zipPath string) (int, error) {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -180,6 +197,18 @@ func Validate(zipPath string) (int, error) {
 	for _, f := range r.File {
 		if err := validateName(f.Name); err != nil {
 			return 0, err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return 0, fmt.Errorf("open entry %q: %w", f.Name, err)
+		}
+		n, err := io.Copy(io.Discard, rc)
+		rc.Close()
+		if err != nil {
+			return 0, fmt.Errorf("read entry %q: %w", f.Name, err)
+		}
+		if uint64(n) != f.UncompressedSize64 {
+			return 0, fmt.Errorf("entry %q: read %d bytes, expected %d", f.Name, n, f.UncompressedSize64)
 		}
 	}
 	return len(r.File), nil
