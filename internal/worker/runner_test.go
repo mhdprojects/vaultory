@@ -188,6 +188,7 @@ type env struct {
 	acc       [2]accounts.Account
 	dirs      [2]string
 	sleeps    []time.Duration
+	clock     time.Time
 	sleepLock sync.Mutex
 }
 
@@ -199,7 +200,8 @@ func newEnv(t *testing.T, retry int) *env {
 		exec: executions.NewStore(db), jobs: jobs.NewStore(db), accs: accounts.NewStore(db, box),
 		conns: connections.NewStore(db, box), staging: t.TempDir(),
 		hc: &fakeHealth{res: domain.HealthResult{Status: domain.Healthy}}, ret: &fakeRetention{}, pub: &recPublisher{},
-		fac: &flakyFactory{fail: map[string]error{}, block: map[string]bool{}, uploads: map[string]int{}},
+		fac:   &flakyFactory{fail: map[string]error{}, block: map[string]bool{}, uploads: map[string]int{}},
+		clock: time.Now().UTC().Truncate(time.Second), // next_retry_at disimpan per detik
 	}
 	e.fb = &fakeBuilder{staging: e.staging}
 	for i := range e.acc {
@@ -222,9 +224,16 @@ func newEnv(t *testing.T, retry int) *env {
 		Checker: e.hc, Health: e.hc, Retention: e.ret, Events: e.pub,
 		Cfg:        config.WorkerConfig{MaxConcurrentJobs: 2, RetryAttempts: retry, RetryInitialDelaySeconds: 30, RetryMaxDelaySeconds: 900},
 		StagingDir: e.staging,
+		// Jam palsu: hanya maju lewat Sleep, agar jeda backoff yang dihitung deterministik.
+		Now: func() time.Time {
+			e.sleepLock.Lock()
+			defer e.sleepLock.Unlock()
+			return e.clock
+		},
 		Sleep: func(ctx context.Context, d time.Duration) error {
 			e.sleepLock.Lock()
 			e.sleeps = append(e.sleeps, d)
+			e.clock = e.clock.Add(d)
 			e.sleepLock.Unlock()
 			return ctx.Err()
 		},
@@ -416,13 +425,11 @@ func TestBuildSucceedsAfterTransientFailure(t *testing.T) {
 	job := e.filesJob(t, "Docs", e.acc[0])
 	x := e.claim(t, job.ID)
 	e.r.Run(context.Background(), x)
-	// TODO(Task 3): setelah upload nyata tersedia, periksa juga got.Status == domain.StatusSucceeded.
-	// Dengan stub upload Task 2, hanya fase build yang dapat diverifikasi.
+	if got := e.status(t, x.ID); got.Status != domain.StatusSucceeded {
+		t.Fatalf("%+v", got)
+	}
 	if art, err := e.exec.ArtifactFor(context.Background(), x.ID); err != nil || art == nil || art.SHA256 != zipSHA("Docs") {
 		t.Fatalf("artifact = %+v err=%v", art, err)
-	}
-	if got := e.status(t, x.ID); strings.Contains(got.Error, "dump exploded") {
-		t.Fatalf("%+v", got)
 	}
 	if len(e.sleeps) != 1 || e.sleeps[0] != 30*time.Second {
 		t.Fatalf("sleeps = %v", e.sleeps)
