@@ -100,6 +100,25 @@ func TestEndToEndFilesBackupToTwoLocalAccounts(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
+	// SPA tersemat (index hasil build atau placeholder bila frontend belum di-build) disajikan di "/" tanpa sesi,
+	// termasuk query redirect OAuth; path API tak dikenal tetap 404 JSON.
+	if resp, err := cl.c.Get(cl.base + "/?gdrive=ok"); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+		if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/html; charset=utf-8" {
+			t.Fatalf("GET /: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
+	}
+	if resp, err := cl.c.Get(cl.base + "/api/v1/nope"); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+		if resp.StatusCode != 404 || resp.Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("GET /api/v1/nope: %d %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
+	}
+
 	if code, out := cl.call("POST", "/api/v1/auth/setup", `{"username":"admin","password":"a-long-password"}`); code != 200 && code != 201 {
 		t.Fatalf("setup: %d %v", code, out)
 	}

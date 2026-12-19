@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
@@ -37,6 +38,8 @@ type Deps struct {
 	Pool        WorkPool
 	Version     string
 	PublicURL   string
+	// SPA menyajikan frontend tersemat untuk path di luar /api (publik: tanpa requireAuth/CSRF). Nil → 404 JSON.
+	SPA http.Handler
 }
 
 func NewRouter(d Deps) http.Handler {
@@ -147,6 +150,10 @@ func NewRouter(d Deps) http.Handler {
 	})
 
 	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+		if d.SPA != nil && !strings.HasPrefix(req.URL.Path, "/api/") && req.URL.Path != "/api" {
+			d.SPA.ServeHTTP(w, req)
+			return
+		}
 		writeError(w, req, http.StatusNotFound, "not_found", "resource not found")
 	})
 	return r

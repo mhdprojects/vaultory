@@ -29,6 +29,7 @@ import (
 	"vaultory/internal/secret"
 	"vaultory/internal/settings"
 	"vaultory/internal/worker"
+	"vaultory/web"
 )
 
 // Batas waktu shutdown. Worker diberi waktu untuk menandai eksekusi aktif sebagai interrupted; yang tidak sempat
@@ -139,6 +140,11 @@ func Run(ctx context.Context, cfg *config.Config, version string, log *slog.Logg
 		return fmt.Errorf("startup recovery: %w", err)
 	}
 
+	dist, err := web.Dist()
+	if err != nil {
+		return fmt.Errorf("embedded frontend: %w", err)
+	}
+
 	// 2) runtime. workCtx sengaja tidak diturunkan dari ctx: shutdown membatalkannya sendiri sesuai urutan.
 	// Pembatalan biasa (cause context.Canceled, bukan worker.ErrCancelled) membuat eksekusi running berakhir
 	// interrupted dengan artifact staging tetap ada, sehingga bisa dilanjutkan oleh Recover.
@@ -172,7 +178,7 @@ func Run(ctx context.Context, cfg *config.Config, version string, log *slog.Logg
 		Handler: api.NewRouter(api.Deps{
 			Auth: authSvc, Accounts: accountSvc, Connections: connStore, Jobs: jobStore, Execs: execStore,
 			Health: healthSvc, Retention: retSvc, Dashboard: dash, Hub: hub, Pool: pool,
-			Version: version, PublicURL: cfg.Server.PublicURL}),
+			Version: version, PublicURL: cfg.Server.PublicURL, SPA: api.NewSPA(dist)}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// Sengaja tanpa WriteTimeout: stream SSE /events berumur panjang (handler memakai deadline per-tulis).
