@@ -1,0 +1,78 @@
+# Vaultory — unit systemd. Pasang ke /etc/systemd/system/vaultory.service (lihat docs/deployment.md).
+#
+# Yang WAJIB disesuaikan operator (gunakan `systemctl edit vaultory` agar file ini tidak perlu diubah):
+#   * Akun storage tipe "local" menulis ke path absolut di luar /var/lib/vaultory. Karena ProtectSystem=strict,
+#     setiap folder tujuan seperti itu harus ditambahkan ke ReadWritePaths= (kalau tidak, penulisan gagal dengan
+#     "read-only file system" — biasanya sudah terlihat saat "Test" akun di UI).
+#   * Job backup file MEMBACA path absolut apa pun. Pembacaan tidak dihalangi ProtectSystem/ProtectHome=read-only,
+#     tetapi user `vaultory` tetap butuh izin baca Unix (mis. grup atau ACL: setfacl -R -m u:vaultory:rX <dir>).
+#   * Tool dump (pg_dump, mysqldump/mariadb-dump) dicari di PATH atau `tool_dir` koneksi; keduanya hanya perlu
+#     bisa dibaca + dieksekusi, jadi /usr, /opt, /usr/local tetap berfungsi dalam mode read-only.
+[Unit]
+Description=Vaultory backup service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vaultory
+Group=vaultory
+ExecStart=/usr/local/bin/vaultory --config /etc/vaultory/config.yaml
+
+# /var/lib/vaultory (database SQLite, master.key, staging/, tmp/) dibuat dan dimiliki vaultory:vaultory.
+StateDirectory=vaultory
+StateDirectoryMode=0700
+# /etc/vaultory dibuat bila belum ada (milik root). config.yaml cukup 0640 root:vaultory.
+ConfigurationDirectory=vaultory
+WorkingDirectory=/var/lib/vaultory
+# Override data_dir dari config.yaml agar selalu sama dengan StateDirectory di atas. Bila data_dir ingin
+# dipindah, ubah baris ini DAN ReadWritePaths/StateDirectory sekaligus.
+Environment=VAULTORY_DATA_DIR=/var/lib/vaultory
+# Opsional: VAULTORY_MASTER_KEY=<base64 32 byte> (dan/atau VAULTORY_LISTEN) di file terpisah root:root 0600.
+# File ini dibaca systemd sebagai root sebelum privilese diturunkan; jangan pernah menaruh rahasia di unit ini.
+# Tanpa VAULTORY_MASTER_KEY, key dibaca dari master_key_file (default /var/lib/vaultory/master.key, dibuat
+# otomatis 0600 pada start pertama).
+EnvironmentFile=-/etc/vaultory/vaultory.env
+
+Restart=on-failure
+RestartSec=5
+# Shutdown graceful app (scheduler -> worker menandai eksekusi interrupted -> HTTP -> DB) butuh hingga ~35 detik.
+TimeoutStopSec=60
+KillSignal=SIGTERM
+# SIGTERM hanya ke proses utama; app membatalkan proses dump anaknya sendiri. Sisa proses di cgroup di-SIGKILL.
+KillMode=mixed
+UMask=0077
+
+# --- Hardening ---
+NoNewPrivileges=true
+# Seluruh filesystem read-only kecuali ReadWritePaths dan StateDirectory.
+ProtectSystem=strict
+# read-only (bukan true) agar job backup file bisa membaca isi /home dan /root.
+ProtectHome=read-only
+ReadWritePaths=/var/lib/vaultory
+# Contoh tujuan akun storage lokal (hapus tanda #, satu path atau dipisah spasi):
+#ReadWritePaths=/srv/backups /mnt/nas/vaultory
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+# AF_NETLINK dipakai glibc (getaddrinfo/AI_ADDRCONFIG) di dalam pg_dump/mysqldump; AF_UNIX untuk socket lokal DB.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Tanpa capability apa pun. Bila server.listen memakai port < 1024, tambahkan
+# AmbientCapabilities=CAP_NET_BIND_SERVICE dan CapabilityBoundingSet=CAP_NET_BIND_SERVICE (lebih baik: reverse proxy).
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Sengaja TIDAK dipakai: MemoryDenyWriteExecute= dan SystemCallFilter= dapat mematahkan tool dump eksternal
+# (versi/distribusi berbeda, JIT di klien tertentu) yang dijalankan dari PATH atau tool_dir.
+
+[Install]
+WantedBy=multi-user.target

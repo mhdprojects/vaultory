@@ -13,6 +13,7 @@ import (
 	"vaultory/internal/config"
 )
 
+// version diisi saat build rilis lewat -ldflags "-X main.version=...".
 var version = "dev"
 
 func main() {
@@ -23,6 +24,12 @@ func main() {
 	if *showVersion {
 		fmt.Println("vaultory", version)
 		return
+	}
+
+	// Dimulai oleh Windows Service Control Manager: siklus hidup dikendalikan SCM (service_windows.go).
+	// Di platform lain selalu false dan proses berjalan seperti biasa (systemd memakai mode ini juga).
+	if handled, code := runAsService(*configPath); handled {
+		os.Exit(code)
 	}
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
