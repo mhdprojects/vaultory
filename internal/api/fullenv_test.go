@@ -71,7 +71,7 @@ func newFullEnv(t *testing.T) *testEnv {
 	}
 	hsvc := health.NewService(fake, healthStore, nil)
 	pool := &fakePool{}
-	env := &testEnv{db: db, pool: pool}
+	env := &testEnv{db: db, pool: pool, execs: execStore}
 	// OnChange menggantikan sinkronisasi scheduler (dipasang oleh app); test menghitung panggilannya.
 	jobStore.OnChange = func() { env.jobChanges.Add(1) }
 	deps := Deps{

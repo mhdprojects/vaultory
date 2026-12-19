@@ -32,6 +32,13 @@ func (h *Hub) Subscribe() (<-chan Event, func()) {
 	}
 }
 
+// Len mengembalikan jumlah subscriber aktif (untuk observabilitas dan test kebocoran subscriber).
+func (h *Hub) Len() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs)
+}
+
 // Publish tidak pernah memblokir: subscriber yang lambat kehilangan event.
 func (h *Hub) Publish(e Event) {
 	h.mu.Lock()

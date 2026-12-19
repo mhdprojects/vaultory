@@ -1027,7 +1027,7 @@ func TestExecutionListDetailLogs(t *testing.T) {
 	if r := e.do(t, "GET", "/api/v1/executions/nope", "", false, c); r.Code != 404 {
 		t.Fatalf("missing: %d", r.Code)
 	}
-	if r := e.do(t, "GET", "/api/v1/executions?status=bogus", "", false, c); r.Code != 400 {
+	if r := e.do(t, "GET", "/api/v1/executions?status=bogus", "", false, c); r.Code != 422 {
 		t.Fatalf("bad status filter: %d", r.Code)
 	}
 }
@@ -1127,6 +1127,14 @@ func TestEventsRequireAuth(t *testing.T) {
 ```
 Helper pendukung di harness: `executionsArtifact(id)` mengembalikan `executions.Artifact{ExecutionID: id, FileName: "x.zip", SizeBytes: 1, SHA256: strings.Repeat("a", 64), StagingPath: "/p"}`; `fakePool.known map[string]bool` (Cancel sukses hanya bila id ada di `known`); `testEnv` memiliki `srv`, `execs`, `hub`, `pool`; `cookieHeader(c)` merangkai header Cookie dari nilai `c` yang dikembalikan `login`.
 
+**Catatan implementasi (menggantikan kode di bawah bila berbeda; lihat kode aktual di repo):**
+- Parameter query tidak valid (`status`, `limit`, `after`, `before`) → **422 `validation`**, konsisten dengan `mapStoreError` (store sendiri mengembalikan `ErrInvalidInput` → 422). 400 hanya untuk JSON body yang rusak.
+- `cancel`: cek keberadaan dulu (id tak dikenal → 404, bukan 409). `Pool.Cancel` sukses tidak menjamin hasil akhir `cancelled` (eksekusi running bisa berakhir succeeded/partial/failed/interrupted), jadi respons 200 berisi `{"cancel_requested":true,"status":<status hasil baca ulang>}`; status akhir dikirim lewat SSE.
+- Rute eksekusi didaftarkan hanya bila `Execs` dan `Pool` non-nil; `/artifacts` bila `Execs` non-nil.
+- `eventsHandler(hub, keepalive)`: subscribe sebelum mengirim `: connected` (klien yang menerimanya pasti menerima event berikutnya), deadline per-tulis lewat `http.ResponseController` (klien macet tidak menahan goroutine; menimpa WriteTimeout server), tipe event yang memuat baris baru dibuang, kegagalan tulis/flush mengakhiri stream dan melepas subscription.
+- `events.Hub.Len()` ditambahkan untuk test kebocoran subscriber.
+- Test memakai `e.pool.allow(id)`, `e.pool.wakes.Load()`, `req.AddCookie(c)`, `r.Raw`; test SSE menunggu kondisi dengan deadline (tanpa sleep tetap).
+
 - [ ] **Step 2: Jalankan, pastikan gagal**
 
 Run: `go test ./internal/api/ -run 'Execution|Cancel|RetryUpload|Artifacts|Events' -v`
@@ -1157,7 +1165,7 @@ func (h executionHandlers) list(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := executions.Filter{JobID: q.Get("job_id"), Status: domain.Status(q.Get("status")), BeforeID: q.Get("before")}
 	if f.Status != "" && !f.Status.Valid() {
-		writeError(w, r, http.StatusBadRequest, "validation", "unknown status filter")
+		writeError(w, r, http.StatusUnprocessableEntity, "validation", "unknown status filter")
 		return
 	}
 	f.Limit, _ = strconv.Atoi(q.Get("limit"))

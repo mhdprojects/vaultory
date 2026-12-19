@@ -120,6 +120,29 @@ func NewRouter(d Deps) http.Handler {
 					})
 				})
 			}
+
+			// cancel/retry-upload memanggil Pool (nil → panic), jadi grup eksekusi butuh Execs dan Pool.
+			if d.Execs != nil && d.Pool != nil {
+				eh := executionHandlers{execs: d.Execs, pool: d.Pool}
+				r.Get("/executions", eh.list)
+				r.Route("/executions/{id}", func(r chi.Router) {
+					r.Get("/", eh.get)
+					r.Get("/logs", eh.logs)
+					r.Post("/cancel", eh.cancel)
+					r.Post("/retry-upload", eh.retryUpload)
+				})
+			}
+			if d.Execs != nil {
+				eh := executionHandlers{execs: d.Execs}
+				r.Get("/artifacts", eh.artifacts)
+			}
+			if d.Dashboard != nil {
+				r.Get("/dashboard", dashboardHandler(d.Dashboard))
+			}
+			if d.Hub != nil {
+				// Jangan pasang middleware kompresi/buffering di rute ini: stream harus bisa di-flush.
+				r.Get("/events", eventsHandler(d.Hub, sseKeepalive))
+			}
 		})
 	})
 

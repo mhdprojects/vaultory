@@ -1,0 +1,185 @@
+package api
+
+import (
+	"log/slog"
+	"net/http"
+	"strconv"
+
+	"github.com/go-chi/chi/v5"
+
+	"vaultory/internal/domain"
+	"vaultory/internal/executions"
+)
+
+// executionHandlers: Execution/Artifact/Destination tidak memuat rahasia; StagingPath disembunyikan (json:"-"),
+// sehingga path di disk server tidak pernah terkirim ke klien.
+type executionHandlers struct {
+	execs *executions.Store
+	pool  WorkPool
+}
+
+// queryInt membaca parameter bilangan bulat opsional. Kosong → 0 (store memakai default); bukan angka → 422.
+func queryInt(w http.ResponseWriter, r *http.Request, name string) (int64, bool) {
+	v := r.URL.Query().Get(name)
+	if v == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		writeError(w, r, http.StatusUnprocessableEntity, "validation", "invalid "+name+" parameter")
+		return 0, false
+	}
+	return n, true
+}
+
+// queryLimit: limit di luar rentang dinormalkan oleh store (<=0 → default, > maks → maks).
+func queryLimit(w http.ResponseWriter, r *http.Request) (int, bool) {
+	n, ok := queryInt(w, r, "limit")
+	if !ok {
+		return 0, false
+	}
+	// Jepit sebelum konversi ke int (aman di platform 32-bit); store tetap memotong ke maksimumnya sendiri.
+	return int(max(min(n, 1<<20), 0)), true
+}
+
+func (h executionHandlers) list(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	f := executions.Filter{JobID: q.Get("job_id"), Status: domain.Status(q.Get("status")), BeforeID: q.Get("before")}
+	if f.Status != "" && !f.Status.Valid() {
+		// 422 "validation" mengikuti konvensi bersama (store juga mengembalikan ErrInvalidInput → 422).
+		writeError(w, r, http.StatusUnprocessableEntity, "validation", "unknown status filter")
+		return
+	}
+	var ok bool
+	if f.Limit, ok = queryLimit(w, r); !ok {
+		return
+	}
+	list, err := h.execs.List(r.Context(), f)
+	if err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	if list == nil {
+		list = []executions.Execution{}
+	}
+	writeJSON(w, r, http.StatusOK, list)
+}
+
+type executionDetail struct {
+	executions.Execution
+	Artifact     *executions.Artifact     `json:"artifact"`
+	Destinations []executions.Destination `json:"destinations"`
+}
+
+func (h executionHandlers) get(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	e, err := h.execs.Get(r.Context(), id)
+	if err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	art, err := h.execs.ArtifactFor(r.Context(), id)
+	if err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	dests, err := h.execs.Destinations(r.Context(), id)
+	if err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	if dests == nil {
+		dests = []executions.Destination{}
+	}
+	writeJSON(w, r, http.StatusOK, executionDetail{Execution: e, Artifact: art, Destinations: dests})
+}
+
+func (h executionHandlers) logs(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	// Store.Logs mengembalikan daftar kosong untuk id tak dikenal; cek keberadaan agar menjadi 404.
+	if _, err := h.execs.Get(r.Context(), id); err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	after, ok := queryInt(w, r, "after")
+	if !ok {
+		return
+	}
+	limit, ok := queryLimit(w, r)
+	if !ok {
+		return
+	}
+	logs, err := h.execs.Logs(r.Context(), id, after, limit)
+	if err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	if logs == nil {
+		logs = []executions.LogEntry{}
+	}
+	writeJSON(w, r, http.StatusOK, logs)
+}
+
+type cancelResult struct {
+	CancelRequested bool          `json:"cancel_requested"`
+	Status          domain.Status `json:"status,omitempty"`
+}
+
+// cancel meminta pembatalan lewat pool. Pool.Cancel yang sukses TIDAK menjamin eksekusi berakhir "cancelled":
+// eksekusi queued langsung menjadi cancelled, tetapi eksekusi running hanya menerima pembatalan context dan bisa
+// tetap berakhir succeeded/partial/failed/interrupted (mis. upload sudah selesai saat sinyal tiba). Karena itu
+// respons melaporkan "cancel_requested" plus status terkini hasil baca ulang; status akhir datang lewat SSE.
+func (h executionHandlers) cancel(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	// Pool mengembalikan ErrNotCancellable juga untuk id tak dikenal; cek dulu agar id tak dikenal → 404.
+	if _, err := h.execs.Get(r.Context(), id); err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	if err := h.pool.Cancel(r.Context(), id); err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	res := cancelResult{CancelRequested: true}
+	e, err := h.execs.Get(r.Context(), id)
+	if err != nil {
+		// Pembatalan sudah terkirim; gagal baca ulang tidak membatalkannya. Catat, lalu kirim tanpa status.
+		slog.WarnContext(r.Context(), "api: re-read after cancel failed", "execution_id", id, "err", err)
+	} else {
+		res.Status = e.Status
+	}
+	writeJSON(w, r, http.StatusOK, res)
+}
+
+// retryUpload mengantrekan ulang eksekusi yang sama; worker melanjutkan dari artifact di staging (tanpa dump ulang).
+func (h executionHandlers) retryUpload(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if err := h.execs.Requeue(r.Context(), id); err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	h.pool.Wake()
+	e, err := h.execs.Get(r.Context(), id)
+	if err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	writeJSON(w, r, http.StatusAccepted, e)
+}
+
+// artifacts hanya mendaftar metadata dari database; tidak ada path klien yang dipakai untuk mengakses berkas.
+func (h executionHandlers) artifacts(w http.ResponseWriter, r *http.Request) {
+	limit, ok := queryLimit(w, r)
+	if !ok {
+		return
+	}
+	items, err := h.execs.ListArtifacts(r.Context(), r.URL.Query().Get("job_id"), limit)
+	if err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	if items == nil {
+		items = []executions.ArtifactItem{}
+	}
+	writeJSON(w, r, http.StatusOK, items)
+}

@@ -39,6 +39,21 @@ func TestCancelStopsDelivery(t *testing.T) {
 	cancel() // idempoten
 }
 
+func TestLenTracksSubscribers(t *testing.T) {
+	h := NewHub()
+	_, cancelA := h.Subscribe()
+	_, cancelB := h.Subscribe()
+	if h.Len() != 2 {
+		t.Fatalf("want 2, got %d", h.Len())
+	}
+	cancelA()
+	cancelA()
+	cancelB()
+	if h.Len() != 0 {
+		t.Fatalf("want 0, got %d", h.Len())
+	}
+}
+
 func TestSlowSubscriberDoesNotBlockPublisher(t *testing.T) {
 	h := NewHub()
 	_, cancel := h.Subscribe() // tidak pernah membaca

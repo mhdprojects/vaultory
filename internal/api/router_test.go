@@ -14,6 +14,7 @@ import (
 	"vaultory/internal/auth"
 	"vaultory/internal/database/dbtest"
 	"vaultory/internal/events"
+	"vaultory/internal/executions"
 )
 
 type testEnv struct {
@@ -21,6 +22,8 @@ type testEnv struct {
 	db   *sql.DB
 	pool *fakePool
 	hub  *events.Hub
+	// execs: store eksekusi yang sama dengan yang dipakai router (hanya newFullEnv).
+	execs *executions.Store
 	// jobChanges menghitung jobs.Store.OnChange (hanya newFullEnv).
 	jobChanges atomic.Int64
 }
