@@ -120,8 +120,9 @@ const FIELD_SPECS: FieldSpec[] = [
 ];
 
 function intOrName(s: string, spec: FieldSpec): number | null {
-  const named = spec.names?.[s.toLowerCase()];
-  if (named !== undefined) return named;
+  const key = s.toLowerCase();
+  // Own keys only: "constructor", "tostring" etc. must not resolve through Object.prototype.
+  if (spec.names && Object.prototype.hasOwnProperty.call(spec.names, key)) return spec.names[key];
   return /^\d+$/.test(s) ? Number(s) : null;
 }
 

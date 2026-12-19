@@ -1,4 +1,4 @@
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useParams } from "react-router-dom";
 import RequireAuth from "@/components/RequireAuth";
 import Layout from "@/components/Layout";
 import AuthPage from "@/pages/AuthPage";
@@ -9,6 +9,13 @@ import Jobs from "@/pages/Jobs";
 import JobWizard from "@/pages/JobWizard";
 import Executions from "@/pages/Executions";
 import ExecutionDetailPage from "@/pages/ExecutionDetail";
+
+// Key the wizard by job id so /jobs/new -> /jobs/:id (or one job to another) starts from a fresh instance
+// instead of reusing seeded state from the previous route.
+function JobWizardRoute() {
+  const { id } = useParams();
+  return <JobWizard key={id ?? "new"} />;
+}
 
 export default function App() {
   return (
@@ -23,8 +30,8 @@ export default function App() {
               (internal/api/handlers_accounts.go); the query string is outside the hash, so it survives this redirect. */}
           <Route path="storage-accounts" element={<Navigate to="/storage" replace />} />
           <Route path="jobs" element={<Jobs />} />
-          <Route path="jobs/new" element={<JobWizard />} />
-          <Route path="jobs/:id" element={<JobWizard />} />
+          <Route path="jobs/new" element={<JobWizardRoute />} />
+          <Route path="jobs/:id" element={<JobWizardRoute />} />
           <Route path="executions" element={<Executions />} />
           <Route path="executions/:id" element={<ExecutionDetailPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />

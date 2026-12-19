@@ -273,3 +273,50 @@ test("retention preview and apply are blocked while retention edits are unsaved"
   expect(screen.queryByText(/unsaved retention changes/i)).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: /apply retention/i })).toBeEnabled();
 });
+
+test("a failed background refetch after seeding keeps the user's typed edits", async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  renderEdit(job, qc);
+  const name = await screen.findByDisplayValue("Nightly PG");
+  await userEvent.clear(name);
+  await userEvent.type(name, "Renamed");
+  vi.mocked(api.get).mockImplementation(async (p: string) => {
+    if (p === "/jobs/j1") throw new ApiError(500, "internal", "boom");
+    if (p.startsWith("/connections")) return conns as any;
+    if (p.startsWith("/storage-accounts")) return accs as any;
+    throw new Error(`unexpected GET ${p}`);
+  });
+  await qc.refetchQueries({ queryKey: ["jobs", "j1"] });
+  expect(await screen.findByText(/could not refresh/i)).toBeInTheDocument();
+  expect(screen.getByLabelText(/job name/i)).toHaveValue("Renamed");
+  expect(screen.queryByText(/could not load the job/i)).not.toBeInTheDocument();
+});
+
+test("a failed mount refetch over a stale cache shows the error and never seeds the stale job", async () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 60_000 } } });
+  qc.setQueryData(["jobs", "j1"], { ...job, enabled: true });
+  let fail = true;
+  vi.spyOn(api, "get").mockImplementation(async (p: string) => {
+    if (p.startsWith("/connections")) return conns as any;
+    if (p.startsWith("/storage-accounts")) return accs as any;
+    if (p === "/jobs/j1") {
+      if (fail) throw new ApiError(500, "internal", "boom");
+      return { ...job, enabled: false } as any;
+    }
+    throw new Error(`unexpected GET ${p}`);
+  });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={["/jobs/j1"]}>
+        <Routes><Route path="/jobs/:id" element={<JobWizard />} /></Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByText(/could not load the job/i)).toBeInTheDocument();
+  expect(screen.queryByDisplayValue("Nightly PG")).not.toBeInTheDocument();
+  // a later successful fetch seeds the fresh job, not the stale cached copy
+  fail = false;
+  await qc.refetchQueries({ queryKey: ["jobs", "j1"] });
+  await screen.findByDisplayValue("Nightly PG");
+  expect(screen.getByRole("checkbox", { name: /enabled/i })).not.toBeChecked();
+});

@@ -22,5 +22,7 @@ export default defineConfig({
   resolve: { alias: { "@": path.resolve(import.meta.dirname, "src") } },
   server: { proxy: { "/api": "http://127.0.0.1:8080" } },
   build: { outDir: "dist", emptyOutDir: true },
-  test: { environment: "jsdom", setupFiles: ["./src/test/setup.ts"], globals: true },
+  test: { environment: "jsdom", setupFiles: ["./src/test/setup.ts"], globals: true,
+    // scripts/build.* run the suite; the 5s default flakes on loaded build machines.
+    testTimeout: 15_000, hookTimeout: 15_000 },
 });

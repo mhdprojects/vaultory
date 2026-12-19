@@ -12,6 +12,9 @@
 Description=Vaultory backup service
 After=network-online.target
 Wants=network-online.target
+# Hentikan restart berulang bila app gagal terus (mis. config salah): maksimal 5 start dalam 120 detik.
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -50,8 +53,9 @@ ProtectSystem=strict
 # read-only (bukan true) agar job backup file bisa membaca isi /home dan /root.
 ProtectHome=read-only
 ReadWritePaths=/var/lib/vaultory
-# Contoh tujuan akun storage lokal (hapus tanda #, satu path atau dipisah spasi):
-#ReadWritePaths=/srv/backups /mnt/nas/vaultory
+# Contoh tujuan akun storage lokal (hapus tanda #, satu path atau dipisah spasi). Awalan "-" membuat unit tetap
+# start bila path belum ada (mis. NAS belum di-mount) alih-alih gagal dengan status 226/NAMESPACE:
+#ReadWritePaths=-/srv/backups -/mnt/nas/vaultory
 PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true

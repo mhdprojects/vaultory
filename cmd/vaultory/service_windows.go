@@ -4,11 +4,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"time"
 
 	"golang.org/x/sys/windows/svc"
@@ -41,6 +43,9 @@ const (
 	exitRuntimeError uint32 = 1
 	exitConfigError  uint32 = 2
 )
+
+// errPanic dikirim ke channel done bila goroutine app.Run panic (sudah dicatat beserta stack).
+var errPanic = errors.New("app panicked")
 
 // Event ID untuk Windows Event Log.
 const (
@@ -106,7 +111,19 @@ func (s *winService) execute(req <-chan svc.ChangeRequest, status chan<- svc.Sta
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- app.Run(ctx, cfg, version, log) }()
+	go func() {
+		// Panic di goroutine app.Run akan mematikan proses tanpa jejak (stderr tidak terhubung saat layanan).
+		// Catat beserta stack ke file log dan Event Log, lalu laporkan sebagai galat agar layanan keluar dengan 1.
+		defer func() {
+			if r := recover(); r != nil {
+				stack := string(debug.Stack())
+				log.Error("panic", "panic", fmt.Sprint(r), "stack", stack)
+				s.errorf("panic: %v\n%s", r, stack)
+				done <- errPanic
+			}
+		}()
+		done <- app.Run(ctx, cfg, version, log)
+	}()
 
 	status <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 	s.info(fmt.Sprintf("vaultory %s started (data dir %s)", version, cfg.DataDir))
@@ -151,6 +168,9 @@ func (s *winService) waitStop(done <-chan error, req <-chan svc.ChangeRequest, s
 	for {
 		select {
 		case err := <-done:
+			if err == errPanic {
+				return true, exitRuntimeError
+			}
 			if err != nil {
 				log.Error("shutdown", "error", err)
 				s.errorf("shutdown: %v", err)

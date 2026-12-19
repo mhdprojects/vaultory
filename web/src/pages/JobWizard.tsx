@@ -743,7 +743,9 @@ export default function JobWizard() {
   // Jobs list), and the form submits a full PUT, so seeding it from stale data would silently revert them.
   const job = useQuery({ queryKey: ["jobs", id], queryFn: () => api.get<Job>(`/jobs/${id}`), enabled: isEdit, refetchOnMount: "always" });
   const [seed, setSeed] = useState<Job | null>(null);
-  const freshJob = job.isFetchedAfterMount && !job.isFetching ? job.data : undefined;
+  // Only a successful fetch made since mount may seed the form: after a failed refetch, job.data is still the
+  // stale cached copy.
+  const freshJob = job.isSuccess && job.isFetchedAfterMount && !job.isFetching ? job.data : undefined;
   // Ignore a seed left over from another job when navigating between /jobs/:id routes.
   const current = seed && seed.id === id ? seed : null;
   useEffect(() => {
@@ -752,7 +754,8 @@ export default function JobWizard() {
   }, [isEdit, current, freshJob, id]);
 
   const title = <h1 className="text-xl font-semibold">{isEdit ? "Edit job" : "New job"}</h1>;
-  if (isEdit && job.isError) {
+  // Once seeded, a failed background refetch must not throw away what the user is typing.
+  if (isEdit && job.isError && !current) {
     const gone = job.error instanceof ApiError && job.error.status === 404;
     return (
       <div className="space-y-4">
@@ -790,6 +793,11 @@ export default function JobWizard() {
   return (
     <div className="space-y-6">
       {title}
+      {isEdit && job.isError && (
+        <p role="status" className="text-sm text-amber-700">
+          Could not refresh the job: {errorMessage(job.error)}. The form shows the copy loaded earlier.
+        </p>
+      )}
       <JobForm
         key={id ?? "new"}
         job={isEdit ? current : null}

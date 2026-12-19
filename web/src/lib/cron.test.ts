@@ -79,3 +79,11 @@ test("isValidTimeZone requires the exact IANA spelling and rejects offsets", () 
   expect(isValidTimeZone("America/New_York")).toBe(true);
   expect(isValidTimeZone("Etc/GMT+7")).toBe(true);
 });
+
+test("cronError rejects Object.prototype names in month and day-of-week fields", () => {
+  for (const name of ["constructor", "toString", "valueOf", "__proto__", "hasOwnProperty"]) {
+    expect(cronError(`0 0 * ${name} *`)).toMatch(/month/i);
+    expect(cronError(`0 0 * * ${name}`)).toMatch(/day of week/i);
+  }
+  expect(cronError("0 0 * jan mon")).toBeNull();
+});
