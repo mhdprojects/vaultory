@@ -9,26 +9,48 @@ type Event struct {
 }
 
 type Hub struct {
-	mu   sync.Mutex
-	subs map[chan Event]struct{}
+	mu     sync.Mutex
+	subs   map[chan Event]struct{}
+	closed bool
 }
 
 func NewHub() *Hub { return &Hub{subs: map[chan Event]struct{}{}} }
 
-// Subscribe mengembalikan channel (buffer 64) dan fungsi cancel yang idempoten.
+// Subscribe mengembalikan channel (buffer 64) dan fungsi cancel yang idempoten. Setelah Close, channel yang
+// dikembalikan sudah tertutup sehingga pembaca langsung berhenti.
 func (h *Hub) Subscribe() (<-chan Event, func()) {
 	ch := make(chan Event, 64)
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
 	h.subs[ch] = struct{}{}
 	h.mu.Unlock()
 	var once sync.Once
 	return ch, func() {
 		once.Do(func() {
 			h.mu.Lock()
-			delete(h.subs, ch)
+			// Close mungkin sudah menutup channel ini: tutup hanya bila masih terdaftar (hindari double close).
+			if _, ok := h.subs[ch]; ok {
+				delete(h.subs, ch)
+				close(ch)
+			}
 			h.mu.Unlock()
-			close(ch)
 		})
+	}
+}
+
+// Close menutup semua channel subscriber (mengakhiri stream SSE saat shutdown) dan menolak subscription baru.
+// Idempoten; Publish setelah Close tidak melakukan apa pun.
+func (h *Hub) Close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.closed = true
+	for ch := range h.subs {
+		delete(h.subs, ch)
+		close(ch)
 	}
 }
 

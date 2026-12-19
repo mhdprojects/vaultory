@@ -46,6 +46,7 @@ type WorkerConfig struct {
 	RetryAttempts            int `yaml:"retry_attempts"`
 	RetryInitialDelaySeconds int `yaml:"retry_initial_delay_seconds"`
 	RetryMaxDelaySeconds     int `yaml:"retry_max_delay_seconds"`
+	PollIntervalMillis       int `yaml:"poll_interval_ms"` // interval polling antrean oleh worker (default 2000)
 }
 
 type HealthConfig struct {
@@ -62,6 +63,7 @@ func Default() Config {
 			RetryAttempts:            3,
 			RetryInitialDelaySeconds: 30,
 			RetryMaxDelaySeconds:     900,
+			PollIntervalMillis:       2000,
 		},
 		Health: HealthConfig{MaxConcurrent: 4, RetentionDays: 7},
 	}
@@ -109,6 +111,9 @@ func (c *Config) validate() error {
 	}
 	if c.Worker.RetryAttempts < 0 {
 		return fmt.Errorf("worker.retry_attempts must be >= 0")
+	}
+	if c.Worker.PollIntervalMillis < 10 {
+		return fmt.Errorf("worker.poll_interval_ms must be >= 10")
 	}
 	if c.Health.MaxConcurrent < 1 {
 		return fmt.Errorf("health.max_concurrent must be >= 1")

@@ -71,3 +71,32 @@ func TestSlowSubscriberDoesNotBlockPublisher(t *testing.T) {
 		t.Fatal("publisher blocked by slow subscriber")
 	}
 }
+
+func TestCloseEndsSubscribers(t *testing.T) {
+	h := NewHub()
+	ch, cancel := h.Subscribe()
+	h.Close()
+	if _, ok := <-ch; ok {
+		t.Fatal("subscriber channel must be closed")
+	}
+	cancel() // tidak boleh double close
+	cancel()
+	h.Close() // idempoten
+	if h.Len() != 0 {
+		t.Fatalf("want 0 subscribers, got %d", h.Len())
+	}
+	h.Publish(Event{Type: "x"}) // tidak panic setelah Close
+}
+
+func TestSubscribeAfterCloseReturnsClosedChannel(t *testing.T) {
+	h := NewHub()
+	h.Close()
+	ch, cancel := h.Subscribe()
+	defer cancel()
+	if _, ok := <-ch; ok {
+		t.Fatal("subscription after Close must be closed immediately")
+	}
+	if h.Len() != 0 {
+		t.Fatalf("closed hub must not register subscribers, got %d", h.Len())
+	}
+}

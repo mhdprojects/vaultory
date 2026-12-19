@@ -295,3 +295,90 @@ func TestEventsRequireAuth(t *testing.T) {
 		t.Fatalf("want 401, got %d", r.Code)
 	}
 }
+
+// recvExecEvent menunggu satu event execution.updated dari hub untuk id tertentu.
+func recvExecEvent(t *testing.T, ch <-chan events.Event, id string) map[string]any {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatal("hub closed")
+			}
+			d, _ := ev.Data.(map[string]any)
+			if ev.Type == "execution.updated" && d["id"] == id {
+				return d
+			}
+		case <-deadline:
+			t.Fatalf("no execution.updated event for %s", id)
+		}
+	}
+}
+
+func TestCancelQueuedPublishesExecutionUpdated(t *testing.T) {
+	e := newFullEnv(t)
+	c := e.login(t)
+	jobID := newJob(t, e, c)
+	x := mustEnqueue(t, e, jobID)
+	e.pool.allow(x.ID)
+	e.pool.onCancel = func(ctx context.Context, id string) {
+		if _, err := e.execs.CancelQueued(ctx, id); err != nil {
+			t.Error(err)
+		}
+	}
+	ch, unsub := e.hub.Subscribe()
+	defer unsub()
+	r := e.do(t, "POST", "/api/v1/executions/"+x.ID+"/cancel", "", true, c)
+	if r.Code != 200 || !strings.Contains(r.Raw, `"status":"cancelled"`) {
+		t.Fatalf("cancel: %d %s", r.Code, r.Raw)
+	}
+	d := recvExecEvent(t, ch, x.ID)
+	if d["status"] != domain.StatusCancelled || d["job_id"] != jobID {
+		t.Fatalf("event payload: %v", d)
+	}
+}
+
+func TestCancelStillRunningPublishesNothing(t *testing.T) {
+	e := newFullEnv(t)
+	c := e.login(t)
+	jobID := newJob(t, e, c)
+	x := mustEnqueue(t, e, jobID)
+	e.pool.allow(x.ID) // pool palsu tidak mengubah status: worker yang akan mengirim status akhir
+	ch, unsub := e.hub.Subscribe()
+	defer unsub()
+	if r := e.do(t, "POST", "/api/v1/executions/"+x.ID+"/cancel", "", true, c); r.Code != 200 {
+		t.Fatalf("cancel: %d %s", r.Code, r.Raw)
+	}
+	select {
+	case ev := <-ch:
+		t.Fatalf("unexpected event %v", ev)
+	default:
+	}
+}
+
+func TestRetryUploadPublishesExecutionUpdated(t *testing.T) {
+	e := newFullEnv(t)
+	c := e.login(t)
+	jobID := newJob(t, e, c)
+	ctx := context.Background()
+	x := mustEnqueue(t, e, jobID)
+	if _, err := e.execs.Claim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.execs.Finish(ctx, x.ID, domain.StatusFailed, "boom", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.execs.SaveArtifact(ctx, executionsArtifact(x.ID)); err != nil {
+		t.Fatal(err)
+	}
+	ch, unsub := e.hub.Subscribe()
+	defer unsub()
+	if r := e.do(t, "POST", "/api/v1/executions/"+x.ID+"/retry-upload", "", true, c); r.Code != 202 {
+		t.Fatalf("retry: %d %s", r.Code, r.Raw)
+	}
+	d := recvExecEvent(t, ch, x.ID)
+	if d["status"] != domain.StatusQueued || d["job_id"] != jobID {
+		t.Fatalf("event payload: %v", d)
+	}
+}

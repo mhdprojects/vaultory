@@ -160,3 +160,17 @@ func TestMaintenanceRunOnceWithoutLoggerDoesNotPanic(t *testing.T) {
 		PurgeSessions: func(ctx context.Context) error { return errors.New("sessions unavailable") }}
 	m.RunOnce(context.Background())
 }
+
+func TestMaintenanceRecoversPanickingTask(t *testing.T) {
+	store, _ := poolStore(t)
+	pruned := 0
+	m := &Maintenance{Exec: store, StagingDir: t.TempDir(), Log: quietLog(),
+		PurgeSessions: func(ctx context.Context) error { panic("boom") },
+		PruneHealth:   func(ctx context.Context) error { pruned++; return nil }}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m.Run(ctx) // RunOnce dijalankan sekali; panic tidak boleh menjatuhkan proses
+	if pruned != 1 {
+		t.Fatalf("tasks after a panicking task must still run, pruned=%d", pruned)
+	}
+}

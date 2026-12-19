@@ -140,3 +140,17 @@ func TestTempDir(t *testing.T) {
 		t.Fatalf("got %q want %q", got, want)
 	}
 }
+
+func TestWorkerPollDefault(t *testing.T) {
+	if got := Default().Worker.PollIntervalMillis; got != 2000 {
+		t.Fatalf("default poll interval = %d, want 2000", got)
+	}
+}
+
+func TestWorkerPollValidated(t *testing.T) {
+	cfg := Default()
+	cfg.Worker.PollIntervalMillis = 5
+	if err := cfg.validate(); err == nil {
+		t.Fatal("poll interval below 10ms must be rejected")
+	}
+}

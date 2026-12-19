@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -80,6 +81,8 @@ type Maintenance struct {
 	Now           func() time.Time
 }
 
+// RunOnce menjalankan semua tugas pemeliharaan. Panic di satu tugas dicatat dan dipulihkan tanpa melewatkan
+// tugas lain, sehingga goroutine background tidak menjatuhkan proses.
 func (m *Maintenance) RunOnce(ctx context.Context) {
 	log := m.Log
 	if log == nil {
@@ -93,28 +96,46 @@ func (m *Maintenance) RunOnce(ctx context.Context) {
 	if now == nil {
 		now = time.Now
 	}
-	if n, err := PurgeStaging(ctx, m.Exec, m.StagingDir, maxAge, now(), log); err != nil {
-		log.Error("purge staging", "error", err)
-	} else if n > 0 {
-		log.Info("staging purged", "artifacts", n)
-	}
-	if m.Retention != nil {
-		if n, err := m.Retention.Sweep(ctx); err != nil {
-			log.Error("retention sweep", "error", err)
+	safe(log, "purge staging", func() {
+		if n, err := PurgeStaging(ctx, m.Exec, m.StagingDir, maxAge, now(), log); err != nil {
+			log.Error("purge staging", "error", err)
 		} else if n > 0 {
-			log.Info("retention sweep", "deleted", n)
+			log.Info("staging purged", "artifacts", n)
 		}
+	})
+	if m.Retention != nil {
+		safe(log, "retention sweep", func() {
+			if n, err := m.Retention.Sweep(ctx); err != nil {
+				log.Error("retention sweep", "error", err)
+			} else if n > 0 {
+				log.Info("retention sweep", "deleted", n)
+			}
+		})
 	}
 	if m.PurgeSessions != nil {
-		if err := m.PurgeSessions(ctx); err != nil {
-			log.Error("purge sessions", "error", err)
-		}
+		safe(log, "purge sessions", func() {
+			if err := m.PurgeSessions(ctx); err != nil {
+				log.Error("purge sessions", "error", err)
+			}
+		})
 	}
 	if m.PruneHealth != nil {
-		if err := m.PruneHealth(ctx); err != nil {
-			log.Error("prune health history", "error", err)
-		}
+		safe(log, "prune health history", func() {
+			if err := m.PruneHealth(ctx); err != nil {
+				log.Error("prune health history", "error", err)
+			}
+		})
 	}
+}
+
+// safe menjalankan fn dan memulihkan panic-nya (dicatat beserta stack trace).
+func safe(log *slog.Logger, task string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("maintenance: panic recovered", "task", task, "panic", r, "stack", string(debug.Stack()))
+		}
+	}()
+	fn()
 }
 
 // Run menjalankan RunOnce segera lalu berkala sampai ctx dibatalkan.

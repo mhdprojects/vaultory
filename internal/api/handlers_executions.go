@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"vaultory/internal/domain"
+	"vaultory/internal/events"
 	"vaultory/internal/executions"
 )
 
@@ -16,6 +17,17 @@ import (
 type executionHandlers struct {
 	execs *executions.Store
 	pool  WorkPool
+	hub   *events.Hub // opsional; nil → tidak ada event
+}
+
+// publishUpdated mengirim "execution.updated" dengan bentuk payload yang sama seperti worker (Runner.emitExec),
+// untuk perubahan status yang terjadi di handler (bukan di worker): queued→cancelled dan retry-upload→queued.
+func (h executionHandlers) publishUpdated(e executions.Execution) {
+	if h.hub == nil {
+		return
+	}
+	h.hub.Publish(events.Event{Type: "execution.updated", Data: map[string]any{
+		"id": e.ID, "job_id": e.JobID, "status": e.Status, "stage": e.Stage}})
 }
 
 // queryInt membaca parameter bilangan bulat opsional. Kosong → 0 (store memakai default); bukan angka → 422.
@@ -128,7 +140,9 @@ type cancelResult struct {
 // cancel meminta pembatalan lewat pool. Pool.Cancel yang sukses TIDAK menjamin eksekusi berakhir "cancelled":
 // eksekusi queued langsung menjadi cancelled, tetapi eksekusi running hanya menerima pembatalan context dan bisa
 // tetap berakhir succeeded/partial/failed/interrupted (mis. upload sudah selesai saat sinyal tiba). Karena itu
-// respons melaporkan "cancel_requested" plus status terkini hasil baca ulang; status akhir datang lewat SSE.
+// respons melaporkan "cancel_requested" plus status terkini hasil baca ulang. Bila pembatalan langsung berlaku
+// (queued → cancelled) handler mengirim event "execution.updated"; untuk eksekusi running, status akhirnya dikirim
+// worker lewat SSE saat eksekusi berakhir (klien yang tidak terhubung ke SSE perlu membaca ulang detailnya).
 func (h executionHandlers) cancel(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	// Pool mengembalikan ErrNotCancellable juga untuk id tak dikenal; cek dulu agar id tak dikenal → 404.
@@ -147,6 +161,10 @@ func (h executionHandlers) cancel(w http.ResponseWriter, r *http.Request) {
 		slog.WarnContext(r.Context(), "api: re-read after cancel failed", "execution_id", id, "err", err)
 	} else {
 		res.Status = e.Status
+		if e.Status == domain.StatusCancelled {
+			// Eksekusi queued dibatalkan langsung oleh pool tanpa melewati worker: worker tidak akan mengirim event.
+			h.publishUpdated(e)
+		}
 	}
 	writeJSON(w, r, http.StatusOK, res)
 }
@@ -164,6 +182,7 @@ func (h executionHandlers) retryUpload(w http.ResponseWriter, r *http.Request) {
 		mapStoreError(w, r, err)
 		return
 	}
+	h.publishUpdated(e)
 	writeJSON(w, r, http.StatusAccepted, e)
 }
 

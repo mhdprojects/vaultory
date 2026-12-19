@@ -123,7 +123,7 @@ func NewRouter(d Deps) http.Handler {
 
 			// cancel/retry-upload memanggil Pool (nil → panic), jadi grup eksekusi butuh Execs dan Pool.
 			if d.Execs != nil && d.Pool != nil {
-				eh := executionHandlers{execs: d.Execs, pool: d.Pool}
+				eh := executionHandlers{execs: d.Execs, pool: d.Pool, hub: d.Hub}
 				r.Get("/executions", eh.list)
 				r.Route("/executions/{id}", func(r chi.Router) {
 					r.Get("/", eh.get)

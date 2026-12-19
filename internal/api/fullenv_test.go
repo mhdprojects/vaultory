@@ -29,15 +29,20 @@ type fakePool struct {
 	wakes atomic.Int64
 	mu    sync.Mutex
 	known map[string]bool
+	// onCancel (opsional) meniru efek pool nyata untuk id yang diterima, mis. CancelQueued.
+	onCancel func(ctx context.Context, id string)
 }
 
 func (p *fakePool) Wake() { p.wakes.Add(1) }
 
-func (p *fakePool) Cancel(_ context.Context, id string) error {
+func (p *fakePool) Cancel(ctx context.Context, id string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.known[id] {
 		return executions.ErrNotCancellable
+	}
+	if p.onCancel != nil {
+		p.onCancel(ctx, id)
 	}
 	return nil
 }
