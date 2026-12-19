@@ -12,10 +12,15 @@ const job = {
   created_at: "", updated_at: "",
 };
 
+const accounts = [
+  { id: "a1", name: "Local disk", provider: "local" },
+  { id: "a2", name: "gdrive-1", provider: "gdrive" },
+];
+
 afterEach(() => vi.restoreAllMocks());
 
 function renderPage() {
-  vi.spyOn(api, "get").mockImplementation(async (p: string) => (p === "/jobs" ? [job] : []) as any);
+  vi.spyOn(api, "get").mockImplementation(async (p: string) => (p === "/jobs" ? [job] : p === "/storage-accounts" ? accounts : []) as any);
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })}>
       <MemoryRouter initialEntries={["/jobs"]}>
@@ -33,7 +38,12 @@ test("lists jobs with a readable schedule and destination count", async () => {
   const row = (await screen.findByText("Nightly PG")).closest("tr")!;
   expect(within(row).getByText(/daily at 23:30/i)).toBeInTheDocument();
   expect(within(row).getByText(/asia\/jakarta/i)).toBeInTheDocument();
-  expect(within(row).getByText("2")).toBeInTheDocument();
+  expect(await within(row).findByText("Local disk")).toBeInTheDocument();
+  expect(within(row).getByText("gdrive-1")).toBeInTheDocument();
+  expect(within(row).getByText("Google Drive")).toBeInTheDocument();
+  expect(within(row).getByText("/ (root)")).toBeInTheDocument();
+  expect(within(row).getByText("/x")).toBeInTheDocument();
+  expect(within(row).getByText("Enabled")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: /new job/i })).toHaveAttribute("href", "/jobs/new");
 });
 
@@ -55,7 +65,7 @@ test("run now explains an overlap conflict", async () => {
 test("toggling enabled PUTs the full job input", async () => {
   renderPage();
   const put = vi.spyOn(api, "put").mockResolvedValue({ ...job, enabled: false });
-  await userEvent.click(await screen.findByRole("checkbox", { name: /enabled nightly pg/i }));
+  await userEvent.click(await screen.findByRole("button", { name: /enabled nightly pg/i }));
   await waitFor(() => expect(put).toHaveBeenCalled());
   expect(put.mock.calls[0]).toEqual([
     "/jobs/j1",

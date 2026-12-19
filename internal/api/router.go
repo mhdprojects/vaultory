@@ -77,6 +77,7 @@ func NewRouter(d Deps) http.Handler {
 					r.Post("/", sh.create)
 					r.Post("/test", sh.testInput)
 					r.Post("/sftp-hostkey", sh.sftpHostKey)
+						r.Get("/gdrive/redirect-uri", sh.gdriveRedirectURI)
 					r.Route("/{id}", func(r chi.Router) {
 						r.Get("/", sh.get)
 						r.Put("/", sh.update)

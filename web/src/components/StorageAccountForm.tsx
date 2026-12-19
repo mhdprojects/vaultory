@@ -1,5 +1,5 @@
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Provider, type StorageAccount, type StorageTestResult } from "@/lib/api";
 import {
   PROVIDERS,
@@ -22,6 +22,63 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 
 const selectClass =
   "h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60 aria-invalid:border-destructive";
+
+/** Menyalin teks ke clipboard; fallback execCommand untuk konteks non-HTTPS (clipboard API tidak tersedia). */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* jatuh ke fallback */
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(ta);
+  }
+}
+
+/** Redirect URI OAuth Google Drive dari konfigurasi server, untuk didaftarkan di Google Cloud Console. */
+function GDriveRedirectInfo() {
+  const { data, isError } = useQuery({
+    queryKey: ["gdrive-redirect-uri"],
+    queryFn: () => api.get<{ redirect_uri: string }>("/storage-accounts/gdrive/redirect-uri"),
+    staleTime: Infinity,
+  });
+  const [copied, setCopied] = useState<"ok" | "fail" | null>(null);
+  const uri = data?.redirect_uri ?? "";
+
+  async function copy() {
+    setCopied((await copyText(uri)) ? "ok" : "fail");
+    setTimeout(() => setCopied(null), 2000);
+  }
+
+  return (
+    <div className="space-y-1.5 rounded-md border bg-slate-50 p-2.5">
+      <Label htmlFor="gdrive-redirect-uri">Authorized redirect URI</Label>
+      <div className="flex gap-2">
+        <Input id="gdrive-redirect-uri" readOnly value={isError ? "" : uri} placeholder={isError ? "Unavailable" : "Loading…"} className="font-mono text-xs" />
+        <Button type="button" variant="outline" onClick={copy} disabled={!uri}>
+          {copied === "ok" ? "Copied" : copied === "fail" ? "Copy failed" : "Copy"}
+        </Button>
+      </div>
+      <p className="text-xs text-slate-500">
+        Register this exact URI under Authorized redirect URIs of your OAuth client (type Web application) in Google Cloud Console. Behind a
+        reverse proxy, set <code>server.public_url</code>. After saving, use Authorize on the account to grant Google Drive access.
+      </p>
+    </div>
+  );
+}
 
 /** A host key presented by an SFTP server, waiting for explicit user confirmation. */
 interface PresentedKey {
@@ -302,9 +359,7 @@ export function StorageAccountForm({ account, onClose }: { account: StorageAccou
           {provider === "ftp" && values.tls_mode !== "none" && values.tls_insecure_skip_verify === true && (
             <p className="text-sm text-amber-700">Without certificate verification the connection can be intercepted.</p>
           )}
-          {provider === "gdrive" && (
-            <p className="text-sm text-slate-500">After saving, use Authorize on the account to grant Google Drive access.</p>
-          )}
+          {provider === "gdrive" && <GDriveRedirectInfo />}
 
           {test.data && (
             <div role="status" className={`rounded-md border p-2 text-sm ${test.data.ok ? "text-green-700" : "text-red-600"}`}>

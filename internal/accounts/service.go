@@ -60,6 +60,10 @@ func NewService(store *Store, factory ProviderFactory, gdriveRedirectURL string)
 
 func (s *Service) Store() *Store { return s.store }
 
+// GDriveRedirectURL mengembalikan redirect URI OAuth Google Drive yang tetap dari konfigurasi server;
+// URI inilah yang harus didaftarkan di Google Cloud Console.
+func (s *Service) GDriveRedirectURL() string { return s.gdriveRedirect }
+
 // scrub menyensor nilai rahasia dari pesan error (lihat storage.Secrets.Scrub).
 func scrub(msg string, sec storage.Secrets) string { return sec.Scrub(msg) }
 

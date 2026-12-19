@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, errorMessage, jobToInput, type Execution, type Job } from "@/lib/api";
+import { api, errorMessage, jobToInput, type Execution, type Job, type StorageAccount } from "@/lib/api";
 import { describeCron } from "@/lib/cron";
+import { PROVIDERS } from "@/lib/providers";
+import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
@@ -17,7 +19,32 @@ function useInvalidateAfterChange() {
   };
 }
 
-function JobRow({ job, onDelete }: { job: Job; onDelete: () => void }) {
+/** Daftar tujuan upload: nama akun, tipe provider, dan folder remote-nya. */
+function Destinations({ job, accounts }: { job: Job; accounts: Map<string, StorageAccount> | undefined }) {
+  if (job.destinations.length === 0) return <span className="text-xs text-slate-400">None</span>;
+  return (
+    <ul className="space-y-1.5">
+      {job.destinations.map((d) => {
+        const acc = accounts?.get(d.account_id);
+        return (
+          <li key={d.account_id} className="leading-tight">
+            <div className="flex items-center gap-1.5">
+              <span className="font-medium">{acc ? acc.name : accounts ? "Unknown account" : "…"}</span>
+              {acc && (
+                <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+                  {PROVIDERS[acc.provider]?.label ?? acc.provider}
+                </Badge>
+              )}
+            </div>
+            <div className="font-mono text-xs text-slate-500">{d.remote_dir ? `/${d.remote_dir.replace(/^\/+/, "")}` : "/ (root)"}</div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function JobRow({ job, accounts, onDelete }: { job: Job; accounts: Map<string, StorageAccount> | undefined; onDelete: () => void }) {
   const navigate = useNavigate();
   const invalidate = useInvalidateAfterChange();
   // One mutation per row so a pending action only disables its own controls.
@@ -48,23 +75,37 @@ function JobRow({ job, onDelete }: { job: Job; onDelete: () => void }) {
           </p>
         )}
       </td>
-      <td className="p-3">{job.job_type === "database" ? "Database" : "Files"}</td>
+      <td className="p-3">
+        <Badge variant="outline" className="border-0 bg-slate-100 font-medium text-slate-700">
+          {job.job_type === "database" ? "Database" : "Files"}
+        </Badge>
+      </td>
       <td className="p-3">
         <div>{describeCron(job.schedule_cron)}</div>
         {job.schedule_cron && <div className="text-xs text-slate-500">{job.timezone}</div>}
       </td>
-      <td className="p-3 text-center">{job.destinations.length}</td>
       <td className="p-3">
-        <input
-          type="checkbox"
-          aria-label={`Enabled ${job.name}`}
-          checked={job.enabled}
-          disabled={toggle.isPending}
-          onChange={(e) => toggle.mutate(e.target.checked)}
-        />
+        <Destinations job={job} accounts={accounts} />
       </td>
       <td className="p-3">
-        <div className="flex flex-wrap justify-end gap-2">
+        {/* Badge sekaligus tombol toggle: klik untuk mengaktifkan/menonaktifkan jadwal. */}
+        <button
+          type="button"
+          aria-label={`Enabled ${job.name}`}
+          aria-pressed={job.enabled}
+          title={job.enabled ? "Scheduled runs are on. Click to disable." : "Scheduled runs are off. Click to enable."}
+          disabled={toggle.isPending}
+          onClick={() => toggle.mutate(!job.enabled)}
+          className="rounded-4xl disabled:opacity-60"
+        >
+          <Badge variant="outline" className={`border-0 font-medium ${job.enabled ? "bg-green-100 text-green-800" : "bg-slate-100 text-slate-600"}`}>
+            <span aria-hidden className={`size-1.5 rounded-full ${job.enabled ? "bg-green-600" : "bg-slate-400"}`} />
+            {job.enabled ? "Enabled" : "Disabled"}
+          </Badge>
+        </button>
+      </td>
+      <td className="p-3">
+        <div className="flex justify-end gap-2 whitespace-nowrap">
           <Button type="button" size="sm" disabled={run.isPending} onClick={() => run.mutate()} aria-label={`Run ${job.name} now`}>
             {run.isPending ? "Starting…" : "Run now"}
           </Button>
@@ -122,6 +163,8 @@ function DeleteDialog({ job, onClose }: { job: Job; onClose: () => void }) {
 export default function Jobs() {
   const [deleting, setDeleting] = useState<Job | null>(null);
   const q = useQuery({ queryKey: QUERY_KEY, queryFn: () => api.get<Job[]>("/jobs") });
+  const accs = useQuery({ queryKey: ["storage-accounts"], queryFn: () => api.get<StorageAccount[]>("/storage-accounts") });
+  const accounts = useMemo(() => (accs.data ? new Map(accs.data.map((a) => [a.id, a])) : undefined), [accs.data]);
 
   return (
     <div className="space-y-4">
@@ -159,8 +202,8 @@ export default function Jobs() {
                 <th scope="col" className="p-3">Name</th>
                 <th scope="col" className="p-3">Type</th>
                 <th scope="col" className="p-3">Schedule</th>
-                <th scope="col" className="p-3 text-center">Destinations</th>
-                <th scope="col" className="p-3">Enabled</th>
+                <th scope="col" className="p-3">Destinations</th>
+                <th scope="col" className="p-3">Status</th>
                 <th scope="col" className="p-3 text-right">
                   <span className="sr-only">Actions</span>
                 </th>
@@ -168,7 +211,7 @@ export default function Jobs() {
             </thead>
             <tbody>
               {q.data.map((j) => (
-                <JobRow key={j.id} job={j} onDelete={() => setDeleting(j)} />
+                <JobRow key={j.id} job={j} accounts={accounts} onDelete={() => setDeleting(j)} />
               ))}
             </tbody>
           </table>

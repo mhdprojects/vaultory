@@ -144,6 +144,11 @@ func (h accountHandlers) sftpHostKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, map[string]any{"fingerprint": fp})
 }
 
+// gdriveRedirectURI menampilkan redirect URI tetap dari konfigurasi agar bisa didaftarkan di Google Cloud Console.
+func (h accountHandlers) gdriveRedirectURI(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, r, http.StatusOK, map[string]any{"redirect_uri": h.svc.GDriveRedirectURL()})
+}
+
 // gdriveAuthorize: redirect URI tetap dari konfigurasi (Service dibuat dengan config.OAuthRedirectURL()).
 func (h accountHandlers) gdriveAuthorize(w http.ResponseWriter, r *http.Request) {
 	u, err := h.svc.GDriveAuthURL(r.Context(), chi.URLParam(r, "id"))
