@@ -1,11 +1,22 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"vaultory/internal/auth"
+	"vaultory/internal/database/dbtest"
+	"vaultory/internal/domain"
+	"vaultory/internal/executions"
+	"vaultory/internal/jobs"
 )
 
 // decodeID mengambil data.id dari respons; gagal bila body tidak valid.
@@ -108,8 +119,14 @@ func TestJobCRUDAndSchedulerSyncCallback(t *testing.T) {
 	if strings.Contains(r.Raw, "s3cret") {
 		t.Fatalf("connection password leaked: %s", r.Raw)
 	}
+	if n := e.jobChanges.Load(); n != 1 {
+		t.Fatalf("create must fire OnChange once, got %d", n)
+	}
 	if r := e.do(t, "POST", "/api/v1/jobs", jobBody(conn, a1), true, c); r.Code != 409 {
 		t.Fatalf("duplicate name: %d", r.Code)
+	}
+	if n := e.jobChanges.Load(); n != 1 {
+		t.Fatalf("failed create must not fire OnChange, got %d", n)
 	}
 	if r := e.do(t, "GET", "/api/v1/jobs", "", false, c); r.Code != 200 || !strings.Contains(r.Raw, "Nightly PG") {
 		t.Fatalf("list: %d %s", r.Code, r.Raw)
@@ -127,11 +144,17 @@ func TestJobCRUDAndSchedulerSyncCallback(t *testing.T) {
 	if r := e.do(t, "PUT", "/api/v1/jobs/missing", upd, true, c); r.Code != 404 {
 		t.Fatalf("update missing: %d", r.Code)
 	}
+	if n := e.jobChanges.Load(); n != 2 {
+		t.Fatalf("update must fire OnChange, got %d", n)
+	}
 	if r := e.do(t, "DELETE", "/api/v1/jobs/"+created.Data.ID, "", true, c); r.Code != 200 {
 		t.Fatalf("delete: %d", r.Code)
 	}
 	if r := e.do(t, "DELETE", "/api/v1/jobs/"+created.Data.ID, "", true, c); r.Code != 404 {
 		t.Fatalf("delete again: %d", r.Code)
+	}
+	if n := e.jobChanges.Load(); n != 3 {
+		t.Fatalf("delete must fire OnChange, got %d", n)
 	}
 	if r := e.do(t, "GET", "/api/v1/jobs", "", false, c); r.Code != 200 || !strings.Contains(r.Raw, `"data":[]`) {
 		t.Fatalf("empty list must be []: %d %s", r.Code, r.Raw)
@@ -189,22 +212,126 @@ func TestRunNowEnqueuesWakesAndRejectsOverlap(t *testing.T) {
 	}
 }
 
+// seedSucceededObject mencatat satu eksekusi sukses dengan satu objek di akun accID (queued_at = at).
+func seedSucceededObject(t *testing.T, e *testEnv, jobID, accID, key string, at time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	st := executions.NewStore(e.db)
+	st.SetClock(func() time.Time { return at })
+	ex, err := st.Enqueue(ctx, jobID, domain.TriggerManual, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := st.Claim(ctx); err != nil || claimed == nil || claimed.ID != ex.ID {
+		t.Fatalf("claim: %v %v", claimed, err)
+	}
+	if err := st.CreateDestinations(ctx, ex.ID, []executions.DestSpec{{AccountID: accID, ObjectKey: key}}); err != nil {
+		t.Fatal(err)
+	}
+	ds, err := st.Destinations(ctx, ex.ID)
+	if err != nil || len(ds) != 1 {
+		t.Fatalf("destinations: %v %v", ds, err)
+	}
+	if err := st.MarkDestUploading(ctx, ds[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkDestSucceeded(ctx, ds[0].ID, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Finish(ctx, ex.ID, domain.StatusSucceeded, "", 1, 4); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func deletedCount(t *testing.T, e *testEnv) int {
+	t.Helper()
+	var n int
+	if err := e.db.QueryRow(`SELECT count(*) FROM execution_destinations WHERE deleted_at IS NOT NULL`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 func TestRetentionPreviewIsReadOnly(t *testing.T) {
 	e := newFullEnv(t)
 	c := e.login(t)
-	a1, _, conn := seedAccountsAndConn(t, e, c)
-	id := createJob(t, e, c, jobBody(conn, a1))
-	r := e.do(t, "GET", "/api/v1/jobs/"+id+"/retention-preview", "", false, c)
-	if r.Code != 200 || !strings.Contains(r.Raw, `"data":[]`) {
+	_, _, conn := seedAccountsAndConn(t, e, c)
+	base := t.TempDir()
+	r := e.do(t, "POST", "/api/v1/storage-accounts",
+		fmt.Sprintf(`{"name":"ret","provider":"local","config":{"base_path":%q},"secrets":{}}`, filepath.ToSlash(base)), true, c)
+	if r.Code != 200 && r.Code != 201 {
+		t.Fatalf("account: %d %s", r.Code, r.Raw)
+	}
+	acc := decodeID(t, r)
+
+	// tanpa kebijakan retensi: preview kosong, apply tidak menghapus apa pun
+	plain := createJob(t, e, c, strings.Replace(jobBody(conn, acc), "Nightly PG", "No Policy", 1))
+	if r := e.do(t, "GET", "/api/v1/jobs/"+plain+"/retention-preview", "", false, c); r.Code != 200 || !strings.Contains(r.Raw, `"data":[]`) {
+		t.Fatalf("preview without policy: %d %s", r.Code, r.Raw)
+	}
+
+	body := strings.Replace(jobBody(conn, acc), `"destinations"`, `"retention_keep_last":1,"destinations"`, 1)
+	id := createJob(t, e, c, body)
+	now := time.Now()
+	keys := []string{"pg/old.zip", "pg/mid.zip", "pg/new.zip"}
+	for i, k := range keys {
+		full := filepath.Join(base, filepath.FromSlash(k))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		seedSucceededObject(t, e, id, acc, k, now.Add(time.Duration(i-3)*time.Hour))
+	}
+
+	r = e.do(t, "GET", "/api/v1/jobs/"+id+"/retention-preview", "", false, c)
+	if r.Code != 200 || !strings.Contains(r.Raw, "pg/old.zip") || !strings.Contains(r.Raw, "pg/mid.zip") || strings.Contains(r.Raw, "pg/new.zip") {
 		t.Fatalf("preview: %d %s", r.Code, r.Raw)
 	}
-	if r := e.do(t, "POST", "/api/v1/jobs/"+id+"/retention-apply", "", true, c); r.Code != 200 || !strings.Contains(r.Raw, `"deleted":0`) {
+	if n := deletedCount(t, e); n != 0 {
+		t.Fatalf("preview must not mark anything deleted, got %d", n)
+	}
+	for _, k := range keys {
+		if _, err := os.Stat(filepath.Join(base, filepath.FromSlash(k))); err != nil {
+			t.Fatalf("preview must not delete %s: %v", k, err)
+		}
+	}
+
+	r = e.do(t, "POST", "/api/v1/jobs/"+id+"/retention-apply", "", true, c)
+	if r.Code != 200 || !strings.Contains(r.Raw, `"deleted":2`) || !strings.Contains(r.Raw, `"errors":[]`) {
 		t.Fatalf("apply: %d %s", r.Code, r.Raw)
 	}
+	if n := deletedCount(t, e); n != 2 {
+		t.Fatalf("apply must mark 2 deleted, got %d", n)
+	}
+	for i, k := range keys {
+		_, err := os.Stat(filepath.Join(base, filepath.FromSlash(k)))
+		if gone := os.IsNotExist(err); gone != (i < 2) {
+			t.Fatalf("%s: gone=%v err=%v", k, gone, err)
+		}
+	}
+	if r := e.do(t, "GET", "/api/v1/jobs/"+id+"/retention-preview", "", false, c); r.Code != 200 || !strings.Contains(r.Raw, `"data":[]`) {
+		t.Fatalf("preview after apply: %d %s", r.Code, r.Raw)
+	}
+
 	if r := e.do(t, "GET", "/api/v1/jobs/missing/retention-preview", "", false, c); r.Code != 404 {
 		t.Fatalf("preview missing: %d", r.Code)
 	}
 	if r := e.do(t, "POST", "/api/v1/jobs/missing/retention-apply", "", true, c); r.Code != 404 {
 		t.Fatalf("apply missing: %d", r.Code)
+	}
+}
+
+func TestJobRoutesRequireAllDeps(t *testing.T) {
+	db := dbtest.New(t)
+	svc := auth.NewService(auth.NewStore(db), auth.NewLimiter(5, time.Minute), time.Hour)
+	// Pool/Execs/Retention tidak ada: rute job tidak boleh didaftarkan (tak ada panic setelah Enqueue).
+	srv := httptest.NewServer(NewRouter(Deps{Auth: svc, Jobs: jobs.NewStore(db), Version: "test"}))
+	t.Cleanup(srv.Close)
+	e := &testEnv{srv: srv, db: db}
+	c := e.login(t)
+	if r := e.do(t, "GET", "/api/v1/jobs", "", false, c); r.Code != 404 {
+		t.Fatalf("want 404 when deps missing, got %d %s", r.Code, r.Raw)
 	}
 }

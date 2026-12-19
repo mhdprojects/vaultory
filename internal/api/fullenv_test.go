@@ -71,6 +71,9 @@ func newFullEnv(t *testing.T) *testEnv {
 	}
 	hsvc := health.NewService(fake, healthStore, nil)
 	pool := &fakePool{}
+	env := &testEnv{db: db, pool: pool}
+	// OnChange menggantikan sinkronisasi scheduler (dipasang oleh app); test menghitung panggilannya.
+	jobStore.OnChange = func() { env.jobChanges.Add(1) }
 	deps := Deps{
 		Auth:        auth.NewService(auth.NewStore(db), auth.NewLimiter(5, time.Minute), time.Hour),
 		Accounts:    accounts.NewService(accStore, accounts.NewFactory(), testRedirect),
@@ -81,7 +84,8 @@ func newFullEnv(t *testing.T) *testEnv {
 	deps.Dashboard = dashboard.New(execStore, noNext{}, health.StatusSource{Store: healthStore, Conns: connStore})
 	srv := httptest.NewServer(NewRouter(deps))
 	t.Cleanup(srv.Close)
-	return &testEnv{srv: srv, db: db, pool: pool, hub: deps.Hub}
+	env.srv, env.hub = srv, deps.Hub
+	return env
 }
 
 // login menyiapkan user admin dan mengembalikan cookie sesinya.

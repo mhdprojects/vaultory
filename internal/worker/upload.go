@@ -166,7 +166,10 @@ func (r *Runner) transfer(ctx context.Context, e executions.Execution, d executi
 	return nil
 }
 
+// redactSecrets memakai storage.Secrets.Scrub (termasuk bentuk URL/JSON-escaped), lalu tetap menyensor
+// nilai mentah yang dilewati Scrub (AccessKey, nilai pendek) seperti perilaku sebelumnya.
 func redactSecrets(msg string, s storage.Secrets) string {
+	msg = s.Scrub(msg)
 	for _, v := range []string{s.Password, s.PrivateKey, s.Passphrase, s.ClientSecret, s.RefreshToken, s.AccessKey, s.SecretKey} {
 		if v != "" {
 			msg = strings.ReplaceAll(msg, v, "***")

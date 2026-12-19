@@ -771,7 +771,7 @@ func TestJobValidationErrors(t *testing.T) {
 	c := e.login(t)
 	a1, _, conn := seedAccountsAndConn(t, e, c)
 	bad := strings.Replace(jobBody(conn, a1), "0 23 * * *", "nonsense", 1)
-	if r := e.do(t, "POST", "/api/v1/jobs", bad, true, c); r.Code != 400 {
+	if r := e.do(t, "POST", "/api/v1/jobs", bad, true, c); r.Code != 422 {
 		t.Fatalf("bad cron: %d %s", r.Code, r.Body)
 	}
 }
@@ -1694,7 +1694,7 @@ git commit -m "feat(app): wire recovery, worker pool, scheduler, health monitor,
 
 ## Self-Review (Plan 4c)
 
-- **Spec coverage §12 (API):** koneksi (+test sebelum simpan, health check manual, riwayat), job (+run, retention preview/apply), eksekusi (list/detail/logs/cancel/retry-upload), artifact, dashboard, SSE `/events`; password tidak pernah dikembalikan (diuji); kesalahan domain dipetakan seragam (400/404/409). §10: handler hanya meng-enqueue lalu `Wake`; manual run menghormati overlap (409). Wiring: recovery sebelum pool, scheduler tersinkron lewat `jobs.Store.OnChange`, monitor dan maintenance berjalan di background, shutdown berurutan sehingga eksekusi aktif menjadi `interrupted` dan dipulihkan saat start berikutnya.
+- **Spec coverage §12 (API):** koneksi (+test sebelum simpan, health check manual, riwayat), job (+run, retention preview/apply), eksekusi (list/detail/logs/cancel/retry-upload), artifact, dashboard, SSE `/events`; password tidak pernah dikembalikan (diuji); kesalahan domain dipetakan seragam (422 validasi, 400 JSON rusak, 404, 409). §10: handler hanya meng-enqueue lalu `Wake`; manual run menghormati overlap (409). Wiring: recovery sebelum pool, scheduler tersinkron lewat `jobs.Store.OnChange`, monitor dan maintenance berjalan di background, shutdown berurutan sehingga eksekusi aktif menjadi `interrupted` dan dipulihkan saat start berikutnya.
 - **Bukti end-to-end:** `TestEndToEndFilesBackupToTwoLocalAccounts` menjalankan rantai penuh API → antrean → worker → ZIP → upload ke dua akun berbeda → status `succeeded` tanpa tool eksternal; ini memverifikasi persyaratan "job A → akun 1, job B → akun 2" pada level sistem (multi-akun sudah diuji pada level job di Plan 4a).
 - **Placeholder scan:** tidak ada TBD. Titik adaptasi eksplisit: signature `app.Run`, nama `cfg.StagingDir()`, `authSvc.PurgeExpired`, serta helper harness `login`/`cookieHeader`/`startEnv` mengikuti pola Plan 1/3 dan harus disesuaikan dengan nama aktual saat eksekusi.
 - **Konsistensi tipe:** `api.Deps` (field baru) dipakai identik di router, harness test, dan `app.go`; `api.WorkPool` dipenuhi `*worker.Pool` (`Wake`, `Cancel`); `health.StatusSource` dipakai di test dan `app.go`; `events.Hub.Close` menambah kontrak Plan 4b.

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"log/slog"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -113,6 +114,10 @@ func (h jobHandlers) retentionApply(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := h.ret.Apply(r.Context(), id)
 	if err != nil {
+		if res.Deleted > 0 {
+			// Apply terputus di tengah jalan: sebagian objek sudah terhapus (tercatat juga di log eksekusi).
+			slog.InfoContext(r.Context(), "api: retention apply interrupted", "job_id", id, "deleted", res.Deleted)
+		}
 		mapStoreError(w, r, err)
 		return
 	}

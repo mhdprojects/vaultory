@@ -104,7 +104,8 @@ func NewRouter(d Deps) http.Handler {
 				})
 			}
 
-			if d.Jobs != nil {
+			// Semua dependensi wajib ada: run memanggil Pool.Wake setelah Enqueue di-commit (nil → panic).
+			if d.Jobs != nil && d.Execs != nil && d.Retention != nil && d.Pool != nil {
 				jh := jobHandlers{jobs: d.Jobs, execs: d.Execs, ret: d.Retention, pool: d.Pool}
 				r.Route("/jobs", func(r chi.Router) {
 					r.Get("/", jh.list)

@@ -176,6 +176,7 @@ func (s *Service) Apply(ctx context.Context, jobID string) (Result, error) {
 	}
 	res := Result{Errors: []string{}}
 	provs := map[string]storage.Provider{}
+	secs := map[string]storage.Secrets{} // rahasia akun untuk menyensor pesan error provider
 	failedAcc := map[string]bool{}
 	for _, c := range cands {
 		if err := ctx.Err(); err != nil {
@@ -186,18 +187,20 @@ func (s *Service) Apply(ctx context.Context, jobID string) (Result, error) {
 		}
 		prov, ok := provs[c.AccountID]
 		if !ok {
-			prov, err = s.provider(ctx, c.AccountID)
+			var sec storage.Secrets
+			prov, sec, err = s.provider(ctx, c.AccountID)
 			if err != nil {
 				failedAcc[c.AccountID] = true
-				msg := fmt.Sprintf("account %s unavailable, nothing deleted there: %v", c.AccountName, err)
+				msg := fmt.Sprintf("account %s unavailable, nothing deleted there: %s", c.AccountName, sec.Scrub(err.Error()))
 				res.Errors = append(res.Errors, msg)
 				s.log(ctx, &res, c.ExecutionID, "warn", "retention skipped: "+msg)
 				continue
 			}
 			provs[c.AccountID] = prov
+			secs[c.AccountID] = sec
 		}
 		if err := s.deleteOne(ctx, prov, c); err != nil {
-			msg := fmt.Sprintf("%s on %s: %v", c.ObjectKey, c.AccountName, err)
+			msg := fmt.Sprintf("%s on %s: %s", c.ObjectKey, c.AccountName, secs[c.AccountID].Scrub(err.Error()))
 			res.Errors = append(res.Errors, msg)
 			s.log(ctx, &res, c.ExecutionID, "warn", "retention failed to delete "+msg)
 			continue
@@ -215,19 +218,21 @@ func (s *Service) log(ctx context.Context, res *Result, executionID, level, msg 
 	}
 }
 
-func (s *Service) provider(ctx context.Context, accountID string) (storage.Provider, error) {
+// provider membangun provider akun dan mengembalikan rahasianya agar pemanggil bisa menyensor pesan error.
+// Bila akun tak bisa dimuat, rahasia kosong (tak ada yang bisa bocor dari akun yang tak terbaca).
+func (s *Service) provider(ctx context.Context, accountID string) (storage.Provider, storage.Secrets, error) {
 	acc, err := s.accounts.Get(ctx, accountID)
 	if err != nil {
-		return nil, err
+		return nil, storage.Secrets{}, err
 	}
 	prov, err := s.factory.Build(ctx, acc)
 	if err != nil {
-		return nil, err
+		return nil, acc.Secrets, err
 	}
 	if prov == nil {
-		return nil, errors.New("no provider")
+		return nil, acc.Secrets, errors.New("no provider")
 	}
-	return prov, nil
+	return prov, acc.Secrets, nil
 }
 
 // deleteOne menghapus objek jauh lebih dulu, baru menandai deleted_at. Key dari DB divalidasi CleanKey

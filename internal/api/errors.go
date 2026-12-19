@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -10,12 +11,19 @@ import (
 	"vaultory/internal/jobs"
 )
 
+// statusClientClosedRequest (499, konvensi nginx): klien memutus request sebelum selesai.
+const statusClientClosedRequest = 499
+
 // mapStoreError menerjemahkan error domain ke respons HTTP. Error tak dikenal → 500 tanpa membocorkan detail.
 func mapStoreError(w http.ResponseWriter, r *http.Request, err error) {
 	var jv *jobs.ValidationError
 	var inUse *connections.InUseError
 	var jobInUse *jobs.InUseError
 	switch {
+	case r.Context().Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
+		// Klien sudah pergi: bukan error server, jangan dicatat sebagai "unexpected". Respons kemungkinan tak terbaca.
+		slog.DebugContext(r.Context(), "api: request cancelled", "path", r.URL.Path, "err", err)
+		writeError(w, r, statusClientClosedRequest, "cancelled", "request cancelled")
 	case errors.Is(err, connections.ErrInvalid): // termasuk *connections.ValidationError
 		// 422 konsisten dengan API akun (Plan 3); pesan bersih lewat UserMessage (tanpa prefix paket).
 		writeError(w, r, http.StatusUnprocessableEntity, "validation", connections.UserMessage(err))

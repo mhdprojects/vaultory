@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ type testEnv struct {
 	db   *sql.DB
 	pool *fakePool
 	hub  *events.Hub
+	// jobChanges menghitung jobs.Store.OnChange (hanya newFullEnv).
+	jobChanges atomic.Int64
 }
 
 func newEnv(t *testing.T) *testEnv {

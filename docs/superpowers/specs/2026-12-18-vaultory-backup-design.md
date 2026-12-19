@@ -372,7 +372,7 @@ Envelope: `{"data": ..., "error": null, "request_id": "..."}` atau `{"data": nul
 | Artifacts | `GET /artifacts` (daftar saja; tanpa restore) |
 | Realtime | `GET /events` (SSE: `execution.updated`, `destination.updated`, `health.changed`) |
 
-Daftar eksekusi memakai `?limit=&before=<id>` (keyset). Kesalahan validasi → 400 `validation`; konflik → 409 (`name_taken`, `in_use` dengan `details.jobs`, `busy`, `overlap`, `no_artifact`, `invalid_state`). Envelope error boleh memuat `details`.
+Daftar eksekusi memakai `?limit=&before=<id>` (keyset). Kesalahan validasi → 422 `validation` (body JSON rusak → 400 `bad_request`); konflik → 409 (`name_taken`, `in_use` dengan `details.jobs`, `busy`, `overlap`, `no_artifact`, `invalid_state`). Envelope error boleh memuat `details`.
 
 ---
 
