@@ -1,4 +1,4 @@
-import { api, ApiError } from "./api";
+import { api, ApiError, qs } from "./api";
 
 function mockFetch(status: number, body: unknown) {
   const f = vi.fn().mockResolvedValue({
@@ -48,4 +48,34 @@ test("401 raises an event so the app can redirect to login", async () => {
   await expect(api.get("/jobs")).rejects.toBeInstanceOf(ApiError);
   expect(spy).toHaveBeenCalled();
   window.removeEventListener("vaultory:unauthorized", spy);
+});
+
+test.each(["/auth/login", "/auth/setup"])("401 from %s does not raise the unauthorized event", async (path) => {
+  mockFetch(401, { data: null, error: { code: "invalid_credentials", message: "invalid username or password" } });
+  const spy = vi.fn();
+  window.addEventListener("vaultory:unauthorized", spy);
+  await expect(api.post(path, { username: "a", password: "b" })).rejects.toMatchObject({
+    status: 401,
+    code: "invalid_credentials",
+  });
+  expect(spy).not.toHaveBeenCalled();
+  window.removeEventListener("vaultory:unauthorized", spy);
+});
+
+describe("qs", () => {
+  test("builds an encoded query string, skipping empty values", () => {
+    expect(qs({ before: "2026-01-01T00:00:00Z", limit: 50, status: undefined, job_id: null, q: "" })).toBe(
+      "?before=2026-01-01T00%3A00%3A00Z&limit=50",
+    );
+  });
+  test("returns an empty string when nothing is set", () => {
+    expect(qs({ a: undefined, b: null, c: "" })).toBe("");
+    expect(qs({})).toBe("");
+  });
+  test("keeps zero and false", () => {
+    expect(qs({ limit: 0, enabled: false })).toBe("?limit=0&enabled=false");
+  });
+  test("encodes special characters", () => {
+    expect(qs({ "job id": "a&b=c" })).toBe("?job+id=a%26b%3Dc");
+  });
 });

@@ -16,6 +16,8 @@ interface Envelope<T> {
   request_id?: string;
 }
 
+const CREDENTIAL_PATHS = new Set(["/auth/login", "/auth/setup"]);
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   // Backend (internal/api/middleware.go) requires X-Vaultory-CSRF: 1 on non-safe methods.
   const headers: Record<string, string> = { "X-Vaultory-CSRF": "1" };
@@ -33,7 +35,9 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     // Empty or non-JSON body (e.g. proxy error page): fall through to the status-based error below.
   }
   if (!res.ok) {
-    if (res.status === 401) window.dispatchEvent(new Event("vaultory:unauthorized"));
+    // A 401 from the credential endpoints means "wrong password", not "session expired": the login page
+    // handles it itself, so do not broadcast it (that would bounce the user around the login screen).
+    if (res.status === 401 && !CREDENTIAL_PATHS.has(path)) window.dispatchEvent(new Event("vaultory:unauthorized"));
     const e = payload?.error;
     throw new ApiError(res.status, e?.code ?? "error", e?.message ?? `HTTP ${res.status}`, e?.details);
   }
@@ -47,12 +51,56 @@ export const api = {
   del: <T>(p: string) => request<T>("DELETE", p),
 };
 
+/** Builds "?a=1&b=x" from params, skipping undefined, null and empty-string values. "" when nothing is set. */
+export function qs(params: Record<string, string | number | boolean | null | undefined>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === "") continue;
+    sp.append(k, String(v));
+  }
+  const out = sp.toString();
+  return out ? `?${out}` : "";
+}
+
 // ---- types (mirror backend JSON; verified against internal/* json tags) ----
 export type DBType = "postgres" | "mysql" | "mariadb";
 export type ExecStatus = "queued" | "running" | "succeeded" | "partial" | "failed" | "cancelled" | "interrupted";
 export type DestStatus = "pending" | "uploading" | "succeeded" | "failed" | "skipped";
 export type HealthStatus = "healthy" | "degraded" | "unhealthy";
 export type ExecStage = "" | "dumping" | "archiving" | "validating" | "uploading";
+
+// ---- auth (internal/api/handlers_auth.go, internal/auth/store.go) ----
+/** GET /auth/status */
+export interface AuthStatus {
+  setup_required: boolean;
+}
+/** Returned by POST /auth/setup, POST /auth/login and GET /auth/me. */
+export interface User {
+  id: string;
+  username: string;
+}
+/** Validation in internal/auth/service.go (minUsername/maxUsername/minPassword). */
+export const AUTH_LIMITS = { minUsername: 3, maxUsername: 64, minPassword: 10 } as const;
+
+// ---- SSE payloads (GET /events; see internal/worker, internal/app, internal/api publishers) ----
+export interface ExecutionUpdatedEvent {
+  id: string;
+  job_id: string;
+  status: ExecStatus;
+  stage: ExecStage;
+}
+export interface DestinationUpdatedEvent {
+  execution_id: string;
+  id: string;
+  account_id: string;
+  status: DestStatus;
+  bytes_uploaded: number;
+}
+export interface HealthChangedEvent {
+  connection_id: string;
+  status: HealthStatus;
+  message: string;
+}
 
 export interface HealthRecord {
   id: string;
