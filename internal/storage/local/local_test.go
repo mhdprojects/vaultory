@@ -132,3 +132,33 @@ func TestListIgnoresPartialFiles(t *testing.T) {
 }
 
 var _ io.Reader = (*failingReader)(nil)
+
+func TestOpen(t *testing.T) {
+	p, base := newProv(t)
+	ctx := context.Background()
+	if err := p.Upload(ctx, "a/x.zip", strings.NewReader("hello"), 5); err != nil {
+		t.Fatal(err)
+	}
+	f, err := p.Open(ctx, "a/x.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(f)
+	f.Close()
+	if string(b) != "hello" {
+		t.Fatalf("got %q", b)
+	}
+	if _, err := p.Open(ctx, "a/missing.zip"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+	if _, err := p.Open(ctx, "a"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("directory: %v", err)
+	}
+	if _, err := p.Open(ctx, "../etc/passwd"); err == nil {
+		t.Fatal("traversal must be rejected")
+	}
+	os.WriteFile(filepath.Join(base, "a", ".x.zip.1.partial"), []byte("x"), 0o600)
+	if _, err := p.Open(ctx, "a/.x.zip.1.partial"); err == nil {
+		t.Fatal("internal partial file must not be openable")
+	}
+}

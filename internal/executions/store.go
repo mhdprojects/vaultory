@@ -85,13 +85,17 @@ func (s *Store) withWriteTx(ctx context.Context, fn func(c *sql.Conn) error) err
 const execCols = `e.id, e.job_id, e.trigger_type, e.status, e.stage, e.attempt, e.queued_at, e.started_at, e.finished_at,
 	e.error_message, e.files_count, e.bytes_processed`
 
-func scanExec(row interface{ Scan(...any) error }, withName bool) (Execution, error) {
+func scanExec(row interface{ Scan(...any) error }, withName, withDownload bool) (Execution, error) {
 	var e Execution
 	var trig, status, stage, queued string
 	var started, finished sql.NullString
 	dest := []any{&e.ID, &e.JobID, &trig, &status, &stage, &e.Attempt, &queued, &started, &finished, &e.Error, &e.FilesCount, &e.BytesProcessed}
+	var download sql.NullString
 	if withName {
 		dest = append(dest, &e.JobName)
+	}
+	if withDownload { // hanya baris List
+		dest = append(dest, &download)
 	}
 	if err := row.Scan(dest...); err != nil {
 		return Execution{}, err
@@ -99,6 +103,7 @@ func scanExec(row interface{ Scan(...any) error }, withName bool) (Execution, er
 	e.Trigger, e.Status, e.Stage = domain.Trigger(trig), domain.Status(status), domain.Stage(stage)
 	e.QueuedAt, _ = domain.ParseTime(queued)
 	e.StartedAt, e.FinishedAt = parseNullTime(started), parseNullTime(finished)
+	e.DownloadDestID = download.String
 	return e, nil
 }
 
@@ -108,7 +113,7 @@ type queryer interface {
 
 func getExec(ctx context.Context, q queryer, id string) (Execution, error) {
 	e, err := scanExec(q.QueryRowContext(ctx,
-		`SELECT `+execCols+`, j.name FROM backup_executions e JOIN backup_jobs j ON j.id = e.job_id WHERE e.id = ?`, id), true)
+		`SELECT `+execCols+`, j.name FROM backup_executions e JOIN backup_jobs j ON j.id = e.job_id WHERE e.id = ?`, id), true, false)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Execution{}, ErrNotFound
 	}
@@ -390,7 +395,11 @@ func (s *Store) List(ctx context.Context, f Filter) ([]Execution, error) {
 		where = append(where, "(e.queued_at, e.rowid) < (SELECT queued_at, rowid FROM backup_executions WHERE id = ?)")
 		args = append(args, f.BeforeID)
 	}
-	q := `SELECT ` + execCols + `, j.name FROM backup_executions e JOIN backup_jobs j ON j.id = e.job_id`
+	// download_dest_id: destinasi Local pertama yang sukses dan belum dihapus (NULL bila tidak ada); subquery,
+	// jadi tidak ada query per baris.
+	q := `SELECT ` + execCols + `, j.name, (SELECT d.id FROM execution_destinations d JOIN storage_accounts a ON a.id = d.account_id
+		WHERE d.execution_id = e.id AND a.provider = 'local' AND d.status = 'succeeded' AND d.deleted_at IS NULL
+		ORDER BY a.name, d.id LIMIT 1) FROM backup_executions e JOIN backup_jobs j ON j.id = e.job_id`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -418,7 +427,7 @@ func (s *Store) List(ctx context.Context, f Filter) ([]Execution, error) {
 	defer rows.Close()
 	var out []Execution
 	for rows.Next() {
-		e, err := scanExec(rows, true)
+		e, err := scanExec(rows, true, true)
 		if err != nil {
 			return nil, err
 		}

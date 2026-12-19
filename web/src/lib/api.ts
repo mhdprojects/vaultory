@@ -205,6 +205,8 @@ export interface Execution {
   error_message: string;
   files_count: number;
   bytes_processed: number;
+  /** Only set by GET /executions: id of a successful Local destination that can be downloaded. */
+  download_dest_id?: string;
 }
 export interface Destination {
   id: string;

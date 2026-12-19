@@ -34,6 +34,8 @@ type Execution struct {
 	Error          string         `json:"error_message"`
 	FilesCount     int64          `json:"files_count"`
 	BytesProcessed int64          `json:"bytes_processed"`
+	// DownloadDestID hanya terisi oleh List: destinasi Local yang sukses dan bisa diunduh (kosong bila tidak ada).
+	DownloadDestID string `json:"download_dest_id,omitempty"`
 }
 
 type Filter struct {

@@ -266,6 +266,33 @@ func (p *Provider) Stat(ctx context.Context, key string) (storage.Object, error)
 	return storage.Object{Key: key, Size: st.Size(), ModTime: st.ModTime()}, nil
 }
 
+// Open membuka objek untuk dibaca (download). Pengecekan path sama seperti Stat: key tidak bisa keluar dari base
+// dan tidak lewat symlink yang keluar. Objek tidak ada atau direktori → storage.ErrNotFound. Pemanggil menutup file.
+func (p *Provider) Open(ctx context.Context, key string) (*os.File, error) {
+	full, err := p.resolveObject(key)
+	if errors.Is(err, errDangling) {
+		return nil, notFound(key)
+	}
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(full)
+	if isNotExist(err) {
+		return nil, notFound(key)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, notFound(key)
+	}
+	return f, nil
+}
+
 // Delete menghapus satu objek (idempoten). Direktori ditolak; direktori induk yang menjadi kosong
 // dipangkas (best-effort) sampai, tetapi tidak termasuk, base.
 func (p *Provider) Delete(ctx context.Context, key string) error {

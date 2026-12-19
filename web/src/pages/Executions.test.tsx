@@ -57,3 +57,14 @@ test("job filter comes from the URL and rows link to the detail page", async () 
   await userEvent.click(await screen.findByRole("link", { name: /nightly pg/i }));
   expect(await screen.findByText("detail page")).toBeInTheDocument();
 });
+
+test("shows a download link only for executions with a downloadable local destination", async () => {
+  vi.spyOn(api, "get").mockImplementation(async (p: string) => {
+    if (p === "/jobs") return [] as any;
+    return [{ ...exec(1), download_dest_id: "d1" }, exec(2)] as any;
+  });
+  renderPage();
+  const link = await screen.findByRole("link", { name: "Download" });
+  expect(link).toHaveAttribute("href", "/api/v1/executions/e1/destinations/d1/download");
+  expect(screen.getAllByRole("link", { name: "Download" })).toHaveLength(1);
+});

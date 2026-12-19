@@ -1,23 +1,110 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"log/slog"
+	"mime"
 	"net/http"
+	"os"
+	"path"
 	"strconv"
 
 	"github.com/go-chi/chi/v5"
 
+	"vaultory/internal/accounts"
 	"vaultory/internal/domain"
 	"vaultory/internal/events"
 	"vaultory/internal/executions"
+	"vaultory/internal/storage"
 )
 
 // executionHandlers: Execution/Artifact/Destination tidak memuat rahasia; StagingPath disembunyikan (json:"-"),
 // sehingga path di disk server tidak pernah terkirim ke klien.
 type executionHandlers struct {
-	execs *executions.Store
-	pool  WorkPool
-	hub   *events.Hub // opsional; nil → tidak ada event
+	execs     *executions.Store
+	pool      WorkPool
+	hub       *events.Hub    // opsional; nil → tidak ada event
+	providers providerSource // untuk download; nil → rute download tidak dipasang
+}
+
+// providerSource membangun provider penyimpanan dari id akun (dipenuhi *accounts.Service).
+type providerSource interface {
+	Provider(ctx context.Context, id string) (storage.Provider, error)
+}
+
+// objectOpener dipenuhi provider yang bisa membuka objek sebagai file lokal (saat ini hanya Local).
+type objectOpener interface {
+	Open(ctx context.Context, key string) (*os.File, error)
+}
+
+// download mengalirkan artifact dari destinasi Local yang sukses. Klien tidak pernah mengirim path: server
+// membaca object_key dari database dan membukanya lewat provider akun (yang menolak key di luar base path).
+func (h executionHandlers) download(w http.ResponseWriter, r *http.Request) {
+	id, destID := chi.URLParam(r, "id"), chi.URLParam(r, "destID")
+	if _, err := h.execs.Get(r.Context(), id); err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	dests, err := h.execs.Destinations(r.Context(), id)
+	if err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	var dest *executions.Destination
+	for i := range dests {
+		if dests[i].ID == destID {
+			dest = &dests[i]
+			break
+		}
+	}
+	if dest == nil {
+		writeError(w, r, http.StatusNotFound, "not_found", "resource not found")
+		return
+	}
+	if dest.Provider != string(accounts.ProviderLocal) || dest.Status != domain.DestSucceeded || dest.DeletedAt != nil {
+		writeError(w, r, http.StatusConflict, "not_downloadable", "this destination cannot be downloaded")
+		return
+	}
+	prov, err := h.providers.Provider(r.Context(), dest.AccountID)
+	if errors.Is(err, accounts.ErrNotFound) {
+		writeError(w, r, http.StatusNotFound, "not_found", "resource not found")
+		return
+	}
+	if err != nil {
+		slog.ErrorContext(r.Context(), "api: download provider", "execution_id", id, "err", err)
+		writeError(w, r, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	op, ok := prov.(objectOpener)
+	if !ok {
+		writeError(w, r, http.StatusConflict, "not_downloadable", "this destination cannot be downloaded")
+		return
+	}
+	f, err := op.Open(r.Context(), dest.ObjectKey)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeError(w, r, http.StatusNotFound, "not_found", "backup file no longer exists on disk")
+		return
+	}
+	if err != nil {
+		slog.ErrorContext(r.Context(), "api: download open", "execution_id", id, "err", err)
+		writeError(w, r, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	name := path.Base(dest.ObjectKey)
+	if art, err := h.execs.ArtifactFor(r.Context(), id); err == nil && art != nil && art.FileName != "" {
+		name = art.FileName
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.ServeContent(w, r, name, st.ModTime(), f)
 }
 
 // publishUpdated mengirim "execution.updated" dengan bentuk payload yang sama seperti worker (Runner.emitExec),

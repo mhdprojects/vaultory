@@ -92,6 +92,7 @@ export default function Executions() {
                 <th scope="col" className="p-3">Started</th>
                 <th scope="col" className="p-3">Duration</th>
                 <th scope="col" className="p-3">Error</th>
+                <th scope="col" className="p-3">Download</th>
               </tr>
             </thead>
             <tbody>
@@ -114,6 +115,17 @@ export default function Executions() {
                   <td className="p-3 whitespace-nowrap">{formatDuration(e.started_at, e.finished_at)}</td>
                   <td className="max-w-xs truncate p-3 text-red-600" title={e.error_message || undefined}>
                     {e.error_message}
+                  </td>
+                  <td className="p-3 whitespace-nowrap">
+                    {e.download_dest_id && (
+                      <a
+                        href={`/api/v1/executions/${e.id}/destinations/${e.download_dest_id}/download`}
+                        download
+                        className="text-blue-600 hover:underline"
+                      >
+                        Download
+                      </a>
+                    )}
                   </td>
                 </tr>
               ))}

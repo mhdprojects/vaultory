@@ -79,6 +79,15 @@ func (s *Service) Get(ctx context.Context, id string) (Account, error) {
 	return s.store.Get(ctx, id)
 }
 
+// Provider membangun provider penyimpanan dari akun tersimpan (tanpa I/O jaringan), mis. untuk download.
+func (s *Service) Provider(ctx context.Context, id string) (storage.Provider, error) {
+	a, err := s.store.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.factory.Build(ctx, a)
+}
+
 func (s *Service) Create(ctx context.Context, in Input) (Account, error) {
 	if err := s.validate(ctx, in, in.Secrets); err != nil {
 		return Account{}, err
