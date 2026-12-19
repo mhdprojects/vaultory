@@ -14,6 +14,7 @@ import (
 func mapStoreError(w http.ResponseWriter, r *http.Request, err error) {
 	var jv *jobs.ValidationError
 	var inUse *connections.InUseError
+	var jobInUse *jobs.InUseError
 	switch {
 	case errors.Is(err, connections.ErrInvalid): // termasuk *connections.ValidationError
 		// 422 konsisten dengan API akun (Plan 3); pesan bersih lewat UserMessage (tanpa prefix paket).
@@ -30,6 +31,8 @@ func mapStoreError(w http.ResponseWriter, r *http.Request, err error) {
 			jobNames = []string{}
 		}
 		writeErrorDetails(w, r, http.StatusConflict, "in_use", connections.UserMessage(err), map[string]any{"jobs": jobNames})
+	case errors.As(err, &jobInUse):
+		writeError(w, r, http.StatusConflict, "in_use", jobs.UserMessage(err))
 	case errors.Is(err, connections.ErrNotFound), errors.Is(err, jobs.ErrNotFound), errors.Is(err, executions.ErrNotFound), errors.Is(err, executions.ErrJobNotFound):
 		writeError(w, r, http.StatusNotFound, "not_found", "resource not found")
 	case errors.Is(err, connections.ErrNameTaken), errors.Is(err, jobs.ErrNameTaken):

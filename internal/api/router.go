@@ -103,6 +103,22 @@ func NewRouter(d Deps) http.Handler {
 					})
 				})
 			}
+
+			if d.Jobs != nil {
+				jh := jobHandlers{jobs: d.Jobs, execs: d.Execs, ret: d.Retention, pool: d.Pool}
+				r.Route("/jobs", func(r chi.Router) {
+					r.Get("/", jh.list)
+					r.Post("/", jh.create)
+					r.Route("/{id}", func(r chi.Router) {
+						r.Get("/", jh.get)
+						r.Put("/", jh.update)
+						r.Delete("/", jh.delete)
+						r.Post("/run", jh.run)
+						r.Get("/retention-preview", jh.retentionPreview)
+						r.Post("/retention-apply", jh.retentionApply)
+					})
+				})
+			}
 		})
 	})
 
