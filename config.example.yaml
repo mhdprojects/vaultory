@@ -1,0 +1,34 @@
+# Vaultory — contoh config.yaml
+# Salin ke config.yaml lalu jalankan:  vaultory -config config.yaml
+# Semua field opsional; nilai di bawah adalah default bawaan.
+
+server:
+  # Alamat HTTP. Default hanya loopback. Ubah ke "0.0.0.0:8080" hanya jika
+  # ada reverse proxy/TLS di depannya.
+  listen: "127.0.0.1:8080"
+
+  # Opsional. URL publik (http/https, tanpa query/fragment). WAJIB diisi bila
+  # di belakang reverse proxy, karena dipakai sebagai redirect URI OAuth Google Drive:
+  #   <public_url>/api/v1/oauth/gdrive/callback
+  # public_url: "https://backup.example.com"
+
+# Folder data: vaultory.db, staging/, tmp/. Bisa juga lewat env VAULTORY_DATA_DIR.
+data_dir: "data"
+
+# File master key (32 byte) untuk mengenkripsi kredensial. Default: <data_dir>/master.key.
+# Alternatif: set env VAULTORY_MASTER_KEY (base64, 32 byte). Jaga izin file ketat dan backup terpisah.
+# master_key_file: "data/master.key"
+
+worker:
+  max_concurrent_jobs: 2            # job backup yang berjalan bersamaan (>= 1)
+  retry_attempts: 3                 # percobaan ulang upload saat gagal (>= 0)
+  retry_initial_delay_seconds: 30   # jeda awal; naik eksponensial
+  retry_max_delay_seconds: 900      # batas atas jeda
+  poll_interval_ms: 2000            # interval polling antrean (>= 10)
+
+health:
+  max_concurrent: 4                 # pengecekan koneksi paralel (>= 1)
+  retention_days: 7                 # lama riwayat health check disimpan
+
+# Override lewat environment (menang atas file ini):
+#   VAULTORY_LISTEN, VAULTORY_DATA_DIR, VAULTORY_MASTER_KEY
