@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,10 +12,14 @@ import (
 
 	"vaultory/internal/auth"
 	"vaultory/internal/database/dbtest"
+	"vaultory/internal/events"
 )
 
 type testEnv struct {
-	srv *httptest.Server
+	srv  *httptest.Server
+	db   *sql.DB
+	pool *fakePool
+	hub  *events.Hub
 }
 
 func newEnv(t *testing.T) *testEnv {
@@ -28,6 +33,7 @@ func newEnv(t *testing.T) *testEnv {
 type resp struct {
 	Code    int
 	Body    map[string]any
+	Raw     string // body mentah, untuk pengecekan kebocoran / substring
 	Cookies []*http.Cookie
 }
 
@@ -49,7 +55,7 @@ func (e *testEnv) do(t *testing.T, method, path, body string, csrf bool, cookies
 	raw, _ := io.ReadAll(res.Body)
 	var m map[string]any
 	json.Unmarshal(raw, &m)
-	return resp{Code: res.StatusCode, Body: m, Cookies: res.Cookies()}
+	return resp{Code: res.StatusCode, Body: m, Raw: string(raw), Cookies: res.Cookies()}
 }
 
 func sessionCookie(r resp) *http.Cookie {

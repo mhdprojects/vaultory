@@ -41,9 +41,9 @@ const (
 )
 
 type HealthResult struct {
-	Status        HealthStatus
-	LatencyMS     int64
-	ServerVersion string
-	ToolVersion   string
-	Message       string
+	Status        HealthStatus `json:"status"`
+	LatencyMS     int64        `json:"latency_ms"`
+	ServerVersion string       `json:"server_version"`
+	ToolVersion   string       `json:"tool_version"`
+	Message       string       `json:"message"`
 }

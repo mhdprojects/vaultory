@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -8,12 +9,34 @@ import (
 
 	"vaultory/internal/accounts"
 	"vaultory/internal/auth"
+	"vaultory/internal/connections"
+	"vaultory/internal/dashboard"
+	"vaultory/internal/events"
+	"vaultory/internal/executions"
+	"vaultory/internal/health"
+	"vaultory/internal/jobs"
+	"vaultory/internal/retention"
 )
 
+// WorkPool adalah bagian worker pool yang dipakai API (dipenuhi *worker.Pool).
+type WorkPool interface {
+	Wake()
+	Cancel(ctx context.Context, id string) error
+}
+
 type Deps struct {
-	Auth     *auth.Service
-	Accounts *accounts.Service
-	Version  string
+	Auth        *auth.Service
+	Accounts    *accounts.Service
+	Connections *connections.Store
+	Jobs        *jobs.Store
+	Execs       *executions.Store
+	Health      *health.Service
+	Retention   *retention.Service
+	Dashboard   *dashboard.Service
+	Hub         *events.Hub
+	Pool        WorkPool
+	Version     string
+	PublicURL   string
 }
 
 func NewRouter(d Deps) http.Handler {
@@ -62,9 +85,24 @@ func NewRouter(d Deps) http.Handler {
 			})
 		}
 
-		// Rute terautentikasi lain didaftarkan di plan berikutnya.
 		r.Group(func(r chi.Router) {
 			r.Use(requireAuth(d.Auth))
+
+			if d.Connections != nil {
+				ch := connectionHandlers{conns: d.Connections, health: d.Health}
+				r.Route("/connections", func(r chi.Router) {
+					r.Get("/", ch.list)
+					r.Post("/", ch.create)
+					r.Post("/test", ch.testInput)
+					r.Route("/{id}", func(r chi.Router) {
+						r.Get("/", ch.get)
+						r.Put("/", ch.update)
+						r.Delete("/", ch.delete)
+						r.Post("/health-check", ch.checkNow)
+						r.Get("/health", ch.history)
+					})
+				})
+			}
 		})
 	})
 

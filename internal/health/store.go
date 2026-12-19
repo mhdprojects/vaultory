@@ -12,10 +12,10 @@ import (
 )
 
 type Record struct {
-	ID           string
-	ConnectionID string
+	ID           string `json:"id"`
+	ConnectionID string `json:"connection_id"`
 	domain.HealthResult
-	CheckedAt time.Time
+	CheckedAt time.Time `json:"checked_at"`
 }
 
 type Store struct {
