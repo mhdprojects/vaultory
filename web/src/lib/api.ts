@@ -1,0 +1,190 @@
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    public code: string,
+    message: string,
+    public details?: unknown,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+interface Envelope<T> {
+  data?: T | null;
+  error?: { code?: string; message?: string; details?: unknown } | null;
+  request_id?: string;
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  // Backend (internal/api/middleware.go) requires X-Vaultory-CSRF: 1 on non-safe methods.
+  const headers: Record<string, string> = { "X-Vaultory-CSRF": "1" };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const res = await fetch(`/api/v1${path}`, {
+    method,
+    headers,
+    credentials: "same-origin",
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  let payload: Envelope<T> | null = null;
+  try {
+    payload = (await res.json()) as Envelope<T>;
+  } catch {
+    // Empty or non-JSON body (e.g. proxy error page): fall through to the status-based error below.
+  }
+  if (!res.ok) {
+    if (res.status === 401) window.dispatchEvent(new Event("vaultory:unauthorized"));
+    const e = payload?.error;
+    throw new ApiError(res.status, e?.code ?? "error", e?.message ?? `HTTP ${res.status}`, e?.details);
+  }
+  return payload?.data as T;
+}
+
+export const api = {
+  get: <T>(p: string) => request<T>("GET", p),
+  post: <T>(p: string, b?: unknown) => request<T>("POST", p, b ?? {}),
+  put: <T>(p: string, b: unknown) => request<T>("PUT", p, b),
+  del: <T>(p: string) => request<T>("DELETE", p),
+};
+
+// ---- types (mirror backend JSON; verified against internal/* json tags) ----
+export type DBType = "postgres" | "mysql" | "mariadb";
+export type ExecStatus = "queued" | "running" | "succeeded" | "partial" | "failed" | "cancelled" | "interrupted";
+export type DestStatus = "pending" | "uploading" | "succeeded" | "failed" | "skipped";
+export type HealthStatus = "healthy" | "degraded" | "unhealthy";
+export type ExecStage = "" | "dumping" | "archiving" | "validating" | "uploading";
+
+export interface HealthRecord {
+  id: string;
+  connection_id: string;
+  status: HealthStatus;
+  latency_ms: number;
+  server_version: string;
+  tool_version: string;
+  message: string;
+  checked_at: string;
+}
+/** Result of a test/check call that is not persisted (domain.HealthResult). */
+export interface HealthResult {
+  status: HealthStatus;
+  latency_ms: number;
+  server_version: string;
+  tool_version: string;
+  message: string;
+}
+export interface Connection {
+  id: string;
+  name: string;
+  db_type: DBType;
+  host: string;
+  port: number;
+  username: string;
+  password_set: boolean;
+  password_unreadable: boolean;
+  database_name: string;
+  tls_mode: string;
+  tool_dir: string;
+  health_enabled: boolean;
+  health_interval_seconds: number;
+  created_at: string;
+  updated_at: string;
+  health: HealthRecord | null;
+}
+export type Provider = "local" | "sftp" | "ftp" | "s3" | "r2" | "gdrive";
+export interface StorageAccount {
+  id: string;
+  name: string;
+  provider: Provider;
+  config: Record<string, unknown>;
+  secrets_set: Record<string, boolean>;
+  secrets_unreadable: boolean;
+  created_at: string;
+  updated_at: string;
+  last_test_ok: boolean | null;
+  last_test_at: string | null;
+  last_test_message: string;
+}
+export interface JobDestination {
+  account_id: string;
+  remote_dir: string;
+}
+export interface Job {
+  id: string;
+  name: string;
+  description: string;
+  job_type: "database" | "files";
+  connection_id?: string;
+  files_config?: unknown;
+  zip_level: number;
+  schedule_cron: string;
+  timezone: string;
+  allow_overlap: boolean;
+  retention_keep_last: number | null;
+  retention_keep_days: number | null;
+  enabled: boolean;
+  destinations: JobDestination[];
+  created_at: string;
+  updated_at: string;
+}
+export interface Execution {
+  id: string;
+  job_id: string;
+  job_name?: string;
+  trigger_type: "manual" | "schedule" | "retry";
+  status: ExecStatus;
+  stage: ExecStage;
+  attempt: number;
+  queued_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  error_message: string;
+  files_count: number;
+  bytes_processed: number;
+}
+export interface Destination {
+  id: string;
+  execution_id: string;
+  account_id: string;
+  account_name: string;
+  provider: string;
+  object_key: string;
+  status: DestStatus;
+  attempts: number;
+  next_retry_at: string | null;
+  bytes_uploaded: number;
+  error_message: string;
+  started_at: string | null;
+  finished_at: string | null;
+  deleted_at: string | null;
+}
+export interface Artifact {
+  id: string;
+  execution_id: string;
+  file_name: string;
+  size_bytes: number;
+  sha256: string;
+  staged: boolean;
+  created_at: string;
+}
+export interface ExecutionDetail extends Execution {
+  artifact: Artifact | null;
+  destinations: Destination[];
+}
+export interface LogEntry {
+  id: number;
+  ts: string;
+  level: string;
+  stage: string;
+  message: string;
+}
+export interface Dashboard {
+  running: number;
+  queued: number;
+  succeeded: number;
+  partial: number;
+  failed: number;
+  last_backup_at: string | null;
+  next_run: { at: string; job_name: string } | null;
+  tracked_bytes: number;
+  health: { healthy: number; degraded: number; unhealthy: number; unknown: number };
+}
