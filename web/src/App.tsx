@@ -19,6 +19,9 @@ export default function App() {
           <Route index element={<Dashboard />} />
           <Route path="connections" element={<Connections />} />
           <Route path="storage" element={<StorageAccounts />} />
+          {/* Google Drive OAuth callback redirects to /?gdrive=...#/storage-accounts
+              (internal/api/handlers_accounts.go); the query string is outside the hash, so it survives this redirect. */}
+          <Route path="storage-accounts" element={<Navigate to="/storage" replace />} />
           <Route path="jobs" element={<Jobs />} />
           <Route path="jobs/new" element={<JobWizard />} />
           <Route path="jobs/:id" element={<JobWizard />} />

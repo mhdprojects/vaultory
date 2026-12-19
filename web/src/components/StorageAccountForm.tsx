@@ -1,0 +1,324 @@
+import { useState, type FormEvent, type ReactNode } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { api, type Provider, type StorageAccount, type StorageTestResult } from "@/lib/api";
+import {
+  PROVIDERS,
+  PROVIDER_KEYS,
+  buildPayload,
+  defaultValues,
+  validateAccount,
+  valuesFromConfig,
+  visibleFields,
+  type AccountPayload,
+  type Field,
+  type FieldErrors,
+  type FormValues,
+} from "@/lib/providers";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+
+const selectClass =
+  "h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60 aria-invalid:border-destructive";
+
+/** A host key presented by an SFTP server, waiting for explicit user confirmation. */
+interface PresentedKey {
+  fingerprint: string;
+  mismatch: boolean;
+}
+
+export function StorageAccountForm({ account, onClose }: { account: StorageAccount | null; onClose: () => void }) {
+  const qc = useQueryClient();
+  const isEdit = account !== null;
+  // Unreadable stored secrets are treated as absent: every required secret must be re-entered.
+  const secretsSet = isEdit && !account.secrets_unreadable ? account.secrets_set : {};
+  const [provider, setProvider] = useState<Provider>(account?.provider ?? "local");
+  const [values, setValues] = useState<FormValues>(() =>
+    account ? { ...valuesFromConfig(account.provider, account.config ?? {}), name: account.name } : { ...defaultValues("local"), name: "" },
+  );
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [presented, setPresented] = useState<PresentedKey | null>(null);
+
+  const test = useMutation({
+    mutationFn: (input: AccountPayload) =>
+      api.post<StorageTestResult>("/storage-accounts/test", isEdit ? { account_id: account.id, ...input } : input),
+    onSuccess: (r) => {
+      if (r.host_key_fingerprint) setPresented({ fingerprint: r.host_key_fingerprint, mismatch: !!r.host_key_mismatch });
+    },
+  });
+  const scan = useMutation({
+    mutationFn: (target: { host: string; port: number }) => api.post<{ fingerprint: string }>("/storage-accounts/sftp-hostkey", target),
+    onSuccess: (r) => setPresented({ fingerprint: r.fingerprint, mismatch: false }),
+  });
+  const save = useMutation({
+    mutationFn: (input: AccountPayload) =>
+      isEdit ? api.put<StorageAccount>(`/storage-accounts/${account.id}`, input) : api.post<StorageAccount>("/storage-accounts", input),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["storage-accounts"] });
+      onClose();
+    },
+  });
+  const busy = test.isPending || save.isPending || scan.isPending;
+
+  function set(key: string, value: string | boolean) {
+    setValues((v) => ({ ...v, [key]: value }));
+    setErrors((e) => {
+      if (!e[key]) return e;
+      const next = { ...e };
+      delete next[key];
+      return next;
+    });
+    if (test.data || test.error) test.reset(); // a result for other values would be misleading
+    if (key === "host" || key === "port") {
+      // A key presented by a different host/port must not be offered for trust.
+      setPresented(null);
+      scan.reset();
+    }
+  }
+
+  function changeProvider(p: Provider) {
+    // Reset provider-specific values so nothing typed for one provider (including secrets) leaks into another.
+    setProvider(p);
+    setValues((v) => ({ ...defaultValues(p), name: v.name }));
+    setErrors({});
+    setPresented(null);
+    test.reset();
+    scan.reset();
+  }
+
+  function check(): boolean {
+    const errs = validateAccount(provider, values, { secretsSet });
+    setErrors(errs);
+    return Object.keys(errs).length === 0;
+  }
+
+  function runTest() {
+    if (busy || !check()) return;
+    test.mutate(buildPayload(provider, values));
+  }
+
+  function runScan() {
+    if (busy) return;
+    const host = String(values.host ?? "").trim();
+    const port = Number(String(values.port ?? "").trim());
+    const errs: FieldErrors = {};
+    if (host === "") errs.host = "Host is required";
+    if (!Number.isInteger(port) || port < 1 || port > 65535) errs.port = "Port must be between 1 and 65535";
+    if (Object.keys(errs).length > 0) {
+      setErrors((e) => ({ ...e, ...errs }));
+      return;
+    }
+    setPresented(null);
+    scan.mutate({ host, port });
+  }
+
+  function trust() {
+    if (!presented) return;
+    set("host_key_fingerprint", presented.fingerprint);
+    setPresented(null);
+  }
+
+  function submit(e: FormEvent) {
+    e.preventDefault();
+    if (busy || !check()) return;
+    save.mutate(buildPayload(provider, values));
+  }
+
+  const aria = (key: string, hint?: string) => ({
+    "aria-invalid": errors[key] ? true : undefined,
+    "aria-describedby": [hint ? `acct-${key}-hint` : "", errors[key] ? `acct-${key}-error` : ""].filter(Boolean).join(" ") || undefined,
+  });
+  const wrap = (key: string, label: string, control: ReactNode, hint?: string) => (
+    <div key={key} className="space-y-1">
+      <Label htmlFor={`acct-${key}`}>{label}</Label>
+      {control}
+      {hint && (
+        <p id={`acct-${key}-hint`} className="text-xs text-slate-500">
+          {hint}
+        </p>
+      )}
+      {errors[key] && (
+        <p id={`acct-${key}-error`} className="text-xs text-red-600">
+          {errors[key]}
+        </p>
+      )}
+    </div>
+  );
+
+  function renderField(f: Field) {
+    const id = `acct-${f.key}`;
+    const v = values[f.key];
+    if (f.type === "checkbox") {
+      return (
+        <div key={f.key} className="flex items-center gap-2">
+          <input id={id} type="checkbox" className="size-4" checked={v === true} onChange={(e) => set(f.key, e.target.checked)} />
+          <Label htmlFor={id}>{f.label}</Label>
+        </div>
+      );
+    }
+    if (f.type === "select") {
+      return wrap(
+        f.key,
+        f.label,
+        <select id={id} className={selectClass} value={String(v ?? "")} onChange={(e) => set(f.key, e.target.value)}>
+          {f.options?.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </select>,
+      );
+    }
+    const text = typeof v === "string" ? v : "";
+    if (f.kind === "secret") {
+      const stored = !!secretsSet[f.key];
+      let hint = f.hint;
+      if (isEdit && account.secrets_unreadable) hint = "Stored credentials cannot be decrypted; enter them again.";
+      else if (stored) hint = "Leave blank to keep the stored value.";
+      const common = {
+        id,
+        value: text,
+        autoComplete: "new-password",
+        spellCheck: false,
+        placeholder: stored ? "•••••• (unchanged)" : f.placeholder,
+        onChange: (e: { target: { value: string } }) => set(f.key, e.target.value),
+        ...aria(f.key, hint),
+      };
+      return wrap(
+        f.key,
+        f.label,
+        f.type === "textarea" ? <Textarea {...common} rows={5} className="font-mono text-xs" /> : <Input {...common} type="password" />,
+        hint,
+      );
+    }
+    const isFingerprint = f.key === "host_key_fingerprint";
+    const hint = isFingerprint ? "Compare with the server's real key (e.g. ssh-keygen -lf) before trusting it." : f.hint;
+    const input = (
+      <Input
+        id={id}
+        value={text}
+        inputMode={f.type === "number" ? "numeric" : undefined}
+        placeholder={f.placeholder}
+        autoComplete="off"
+        spellCheck={false}
+        className={isFingerprint ? "font-mono text-xs" : undefined}
+        onChange={(e) => set(f.key, e.target.value)}
+        {...aria(f.key, hint)}
+      />
+    );
+    if (isFingerprint) {
+      return (
+        <div key={f.key} className="space-y-2 rounded-md border p-3">
+          {wrap(f.key, f.label, input, hint)}
+          <Button type="button" variant="outline" size="sm" onClick={runScan} disabled={busy}>
+            {scan.isPending ? "Scanning…" : "Scan host key"}
+          </Button>
+          {scan.error && (
+            <p role="alert" className="text-sm text-red-600">
+              Scan failed: {(scan.error as Error).message}
+            </p>
+          )}
+          {presented && (
+            <div role="status" className="space-y-2 rounded-md bg-slate-50 p-2 text-sm">
+              {presented.mismatch ? (
+                <p className="font-medium text-red-700">
+                  Warning: the server's host key has changed. This can mean a man-in-the-middle attack. Only trust it if you know the
+                  key was rotated.
+                </p>
+              ) : (
+                <p>The server presented this host key:</p>
+              )}
+              <code className="block break-all font-mono text-xs">{presented.fingerprint}</code>
+              <div className="flex gap-2">
+                <Button type="button" size="sm" variant={presented.mismatch ? "destructive" : "default"} onClick={trust}>
+                  Trust this key
+                </Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => setPresented(null)}>
+                  Dismiss
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+    return wrap(f.key, f.label, input, hint);
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && !save.isPending && onClose()}>
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{isEdit ? `Edit ${account.name}` : "Add storage account"}</DialogTitle>
+          <DialogDescription>Where backups are uploaded. Credentials are stored encrypted and never shown again.</DialogDescription>
+        </DialogHeader>
+        <form onSubmit={submit} noValidate autoComplete="off" className="space-y-3">
+          {wrap(
+            "name",
+            "Name",
+            <Input id="acct-name" value={String(values.name ?? "")} autoComplete="off" onChange={(e) => set("name", e.target.value)} {...aria("name")} />,
+          )}
+          {wrap(
+            "provider",
+            "Provider",
+            <select
+              id="acct-provider"
+              aria-describedby={isEdit ? "acct-provider-hint" : undefined}
+              className={selectClass}
+              value={provider}
+              disabled={isEdit}
+              onChange={(e) => changeProvider(e.target.value as Provider)}
+            >
+              {PROVIDER_KEYS.map((p) => (
+                <option key={p} value={p}>
+                  {PROVIDERS[p].label}
+                </option>
+              ))}
+            </select>,
+            isEdit ? "The provider cannot be changed after creation." : undefined,
+          )}
+          {visibleFields(provider, values).map(renderField)}
+          {provider === "ftp" && values.tls_mode === "none" && (
+            <p className="text-sm text-amber-700">Plain FTP sends the password and backups unencrypted.</p>
+          )}
+          {provider === "ftp" && values.tls_mode !== "none" && values.tls_insecure_skip_verify === true && (
+            <p className="text-sm text-amber-700">Without certificate verification the connection can be intercepted.</p>
+          )}
+          {provider === "gdrive" && (
+            <p className="text-sm text-slate-500">After saving, use Authorize on the account to grant Google Drive access.</p>
+          )}
+
+          {test.data && (
+            <div role="status" className={`rounded-md border p-2 text-sm ${test.data.ok ? "text-green-700" : "text-red-600"}`}>
+              {test.data.ok ? "Connection OK" : `Test failed: ${test.data.message}`}
+            </div>
+          )}
+          {test.error && (
+            <p role="alert" className="text-sm text-red-600">
+              Test failed: {(test.error as Error).message}
+            </p>
+          )}
+          {save.error && (
+            <p role="alert" className="text-sm text-red-600">
+              {(save.error as Error).message}
+            </p>
+          )}
+
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose} disabled={save.isPending}>
+              Cancel
+            </Button>
+            <Button type="button" variant="secondary" onClick={runTest} disabled={busy}>
+              {test.isPending ? "Testing…" : "Test connection"}
+            </Button>
+            <Button type="submit" disabled={busy}>
+              {save.isPending ? "Saving…" : "Save"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

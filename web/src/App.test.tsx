@@ -18,4 +18,16 @@ describe("App", () => {
     );
     expect(await screen.findByRole("heading", { name: /sign in/i })).toBeInTheDocument();
   });
+
+  it("routes the Google Drive OAuth callback target (#/storage-accounts) to the storage page", async () => {
+    vi.spyOn(api, "get").mockImplementation(async (p: string) => (p === "/auth/me" ? { id: "u1", username: "admin" } : []));
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={["/storage-accounts"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByRole("heading", { name: /storage accounts/i })).toBeInTheDocument();
+  });
 });

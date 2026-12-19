@@ -138,7 +138,24 @@ export interface Connection {
   updated_at: string;
   health: HealthRecord | null;
 }
+/** Job names from a 409 in_use error (internal/api: details.jobs); null for any other error, [] when none listed. */
+export function inUseJobs(err: unknown): string[] | null {
+  if (!(err instanceof ApiError) || err.code !== "in_use") return null;
+  const jobs = (err.details as { jobs?: unknown } | undefined)?.jobs;
+  return Array.isArray(jobs) ? jobs.filter((j): j is string => typeof j === "string") : [];
+}
+
+// ---- storage accounts (internal/accounts/model.go PublicAccount, service.go TestResult) ----
 export type Provider = "local" | "sftp" | "ftp" | "s3" | "r2" | "gdrive";
+/** Result of POST /storage-accounts/{id}/test and POST /storage-accounts/test (HTTP 200 even when ok is false). */
+export interface StorageTestResult {
+  ok: boolean;
+  message: string;
+  /** Set when an SFTP server presented a host key that is not (or no longer) trusted. */
+  host_key_fingerprint?: string;
+  host_key_mismatch?: boolean;
+}
+/** Secrets are never returned: secrets_set only says which secret fields are stored. */
 export interface StorageAccount {
   id: string;
   name: string;

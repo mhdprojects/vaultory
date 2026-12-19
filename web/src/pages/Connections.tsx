@@ -1,18 +1,11 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ApiError, type Connection, type HealthResult, api } from "@/lib/api";
+import { type Connection, type HealthResult, api, inUseJobs } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { StatusBadge } from "@/components/StatusBadge";
 import { ConnectionForm } from "@/components/ConnectionForm";
 import { relativeTime } from "@/lib/format";
-
-/** Job names from a 409 in_use error (internal/api/errors.go: details.jobs). */
-function inUseJobs(err: unknown): string[] | null {
-  if (!(err instanceof ApiError) || err.code !== "in_use") return null;
-  const jobs = (err.details as { jobs?: unknown } | undefined)?.jobs;
-  return Array.isArray(jobs) ? jobs.filter((j): j is string => typeof j === "string") : [];
-}
 
 function ConnectionRow({
   c,
