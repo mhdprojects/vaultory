@@ -182,7 +182,8 @@ export function buildPayload(provider: Provider, values: FormValues): AccountPay
       config[f.key] = v === true;
       continue;
     }
-    if (v === undefined || v === "" || typeof v === "boolean") continue;
+    if (v === undefined || typeof v === "boolean" || v.trim() === "") continue;
+    // Whitespace-only secrets count as blank (kept on update); real values are sent verbatim.
     if (f.kind === "secret") secrets[f.key] = v;
     else config[f.key] = NUMERIC.has(f.key) ? Number(v.trim()) : v.trim();
   }

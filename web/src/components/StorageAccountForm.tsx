@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, type Provider, type StorageAccount, type StorageTestResult } from "@/lib/api";
 import {
@@ -40,17 +40,25 @@ export function StorageAccountForm({ account, onClose }: { account: StorageAccou
   );
   const [errors, setErrors] = useState<FieldErrors>({});
   const [presented, setPresented] = useState<PresentedKey | null>(null);
+  // Bumped whenever the SFTP target (host/port/provider) changes; a scan or test started for an older target
+  // must not offer its host key for trust.
+  const targetGen = useRef(0);
 
   const test = useMutation({
     mutationFn: (input: AccountPayload) =>
       api.post<StorageTestResult>("/storage-accounts/test", isEdit ? { account_id: account.id, ...input } : input),
-    onSuccess: (r) => {
+    onMutate: () => targetGen.current,
+    onSuccess: (r, _input, gen) => {
+      if (gen !== targetGen.current) return;
       if (r.host_key_fingerprint) setPresented({ fingerprint: r.host_key_fingerprint, mismatch: !!r.host_key_mismatch });
     },
   });
   const scan = useMutation({
     mutationFn: (target: { host: string; port: number }) => api.post<{ fingerprint: string }>("/storage-accounts/sftp-hostkey", target),
-    onSuccess: (r) => setPresented({ fingerprint: r.fingerprint, mismatch: false }),
+    onMutate: () => targetGen.current,
+    onSuccess: (r, _target, gen) => {
+      if (gen === targetGen.current) setPresented({ fingerprint: r.fingerprint, mismatch: false });
+    },
   });
   const save = useMutation({
     mutationFn: (input: AccountPayload) =>
@@ -63,7 +71,13 @@ export function StorageAccountForm({ account, onClose }: { account: StorageAccou
   const busy = test.isPending || save.isPending || scan.isPending;
 
   function set(key: string, value: string | boolean) {
-    setValues((v) => ({ ...v, [key]: value }));
+    const targetChanged = (key === "host" || key === "port") && values[key] !== value;
+    setValues((v) => {
+      const next = { ...v, [key]: value };
+      // A fingerprint trusted for another host/port must never be saved for this one: re-scan and re-trust.
+      if (targetChanged && "host_key_fingerprint" in v) next.host_key_fingerprint = "";
+      return next;
+    });
     setErrors((e) => {
       if (!e[key]) return e;
       const next = { ...e };
@@ -71,8 +85,9 @@ export function StorageAccountForm({ account, onClose }: { account: StorageAccou
       return next;
     });
     if (test.data || test.error) test.reset(); // a result for other values would be misleading
-    if (key === "host" || key === "port") {
+    if (targetChanged) {
       // A key presented by a different host/port must not be offered for trust.
+      targetGen.current++;
       setPresented(null);
       scan.reset();
     }
@@ -81,6 +96,7 @@ export function StorageAccountForm({ account, onClose }: { account: StorageAccou
   function changeProvider(p: Provider) {
     // Reset provider-specific values so nothing typed for one provider (including secrets) leaks into another.
     setProvider(p);
+    targetGen.current++;
     setValues((v) => ({ ...defaultValues(p), name: v.name }));
     setErrors({});
     setPresented(null);

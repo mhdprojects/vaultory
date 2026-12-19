@@ -19,12 +19,37 @@ interface OAuthNotice {
  * "/?gdrive=ok#/storage-accounts" or "/?gdrive=error&message=...#/storage-accounts". The query string sits
  * before the hash, so it is read from window.location, not from the hash router.
  */
+// The fixed messages gdriveCallback/callbackMessage can emit. Anything else in the URL is attacker-controllable
+// text (anyone can craft a link to this page) and is never displayed.
+const CALLBACK_MESSAGES = new Set([
+  "authorization was denied or failed",
+  "invalid or expired authorization state",
+  "storage account no longer exists",
+  "stored credentials cannot be decrypted; re-enter them",
+  "invalid authorization request",
+  "google token exchange failed",
+  "authorization failed",
+]);
+
 function readOAuthNotice(): OAuthNotice | null {
   const sp = new URLSearchParams(window.location.search);
   const v = sp.get("gdrive");
   if (v === "ok") return { ok: true, message: "Google Drive authorized." };
-  if (v === "error") return { ok: false, message: `Google Drive authorization failed: ${sp.get("message") || "unknown error"}` };
+  if (v === "error") {
+    const m = sp.get("message") ?? "";
+    return { ok: false, message: CALLBACK_MESSAGES.has(m) ? `Google Drive authorization failed: ${m}` : "Google Drive authorization failed." };
+  }
   return null;
+}
+
+/** Only ever navigate to Google's consent page, whatever the API returned. */
+function isGoogleAuthURL(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && u.hostname === "accounts.google.com" && !u.username && !u.password && (u.port === "" || u.port === "443");
+  } catch {
+    return false;
+  }
 }
 
 function clearOAuthParams() {
@@ -46,7 +71,11 @@ function AccountRow({ a, onEdit, onDelete }: { a: StorageAccount; onEdit: () => 
     onSettled: () => void qc.invalidateQueries({ queryKey: QUERY_KEY }),
   });
   const authorize = useMutation({
-    mutationFn: () => api.post<{ url: string }>(`/storage-accounts/${a.id}/gdrive/authorize`),
+    mutationFn: async () => {
+      const r = await api.post<{ url: string }>(`/storage-accounts/${a.id}/gdrive/authorize`);
+      if (typeof r?.url !== "string" || !isGoogleAuthURL(r.url)) throw new Error("unexpected authorization URL from the server");
+      return r;
+    },
     // Full-page redirect (no popup to be blocked); Google redirects back to the callback, which returns here.
     onSuccess: (r) => window.location.assign(r.url),
   });

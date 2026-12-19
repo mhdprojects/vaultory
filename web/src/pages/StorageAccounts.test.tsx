@@ -190,3 +190,84 @@ test("an account with unreadable secrets requires re-entering them", async () =>
   expect(await screen.findByText(/password is required/i)).toBeInTheDocument();
   expect(put).not.toHaveBeenCalled();
 });
+
+test("Authorize refuses to redirect anywhere but https://accounts.google.com", async () => {
+  vi.spyOn(api, "get").mockResolvedValue(accounts);
+  vi.spyOn(api, "post").mockResolvedValue({ url: "https://evil.example.com/o/oauth2/auth?x=1" });
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...window.location, assign });
+  renderPage();
+  await userEvent.click(await screen.findByRole("button", { name: /authorize/i }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/unexpected authorization url/i);
+  expect(assign).not.toHaveBeenCalled();
+});
+
+test("Authorize refuses a non-https Google URL", async () => {
+  vi.spyOn(api, "get").mockResolvedValue(accounts);
+  vi.spyOn(api, "post").mockResolvedValue({ url: "http://accounts.google.com/o/oauth2/auth" });
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...window.location, assign });
+  renderPage();
+  await userEvent.click(await screen.findByRole("button", { name: /authorize/i }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/unexpected authorization url/i);
+  expect(assign).not.toHaveBeenCalled();
+});
+
+test("a crafted callback message is not echoed", async () => {
+  window.history.replaceState(null, "", "/?gdrive=error&message=Call%20support%20at%20evil.example#/storage");
+  vi.spyOn(api, "get").mockResolvedValue(accounts);
+  renderPage();
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(/google drive authorization failed/i);
+  expect(alert).not.toHaveTextContent(/evil/);
+});
+
+test("gdrive=ok ignores any message parameter", async () => {
+  window.history.replaceState(null, "", "/?gdrive=ok&message=visit%20evil.example#/storage");
+  vi.spyOn(api, "get").mockResolvedValue(accounts);
+  renderPage();
+  expect(await screen.findByText(/google drive authorized/i)).toBeInTheDocument();
+  expect(screen.queryByText(/evil/)).not.toBeInTheDocument();
+});
+
+test("changing the host clears a trusted fingerprint so it must be re-trusted", async () => {
+  vi.spyOn(api, "get").mockResolvedValue(accounts);
+  const put = vi.spyOn(api, "put");
+  renderPage();
+  await userEvent.click(await screen.findByRole("button", { name: "Edit nas" }));
+  const dialog = screen.getByRole("dialog");
+  const fp = within(dialog).getByLabelText(/host key fingerprint/i);
+  expect(fp).toHaveValue("SHA256:old");
+  await userEvent.type(within(dialog).getByLabelText(/^host$/i), "2");
+  expect(fp).toHaveValue("");
+  await userEvent.click(within(dialog).getByRole("button", { name: /^save/i }));
+  expect(await within(dialog).findByText(/trust the server's host key/i)).toBeInTheDocument();
+  expect(put).not.toHaveBeenCalled();
+});
+
+test("a scan that finishes after the host changed is not offered for trust", async () => {
+  vi.spyOn(api, "get").mockResolvedValue(accounts);
+  let resolve!: (v: unknown) => void;
+  vi.spyOn(api, "post").mockReturnValue(new Promise((r) => (resolve = r)));
+  renderPage();
+  await userEvent.click(await screen.findByRole("button", { name: "Edit nas" }));
+  const dialog = screen.getByRole("dialog");
+  await userEvent.click(within(dialog).getByRole("button", { name: /scan host key/i }));
+  await userEvent.type(within(dialog).getByLabelText(/^host$/i), "2");
+  resolve({ fingerprint: "SHA256:stale" });
+  await new Promise((r) => setTimeout(r, 50));
+  expect(within(dialog).queryByText("SHA256:stale")).not.toBeInTheDocument();
+  expect(within(dialog).queryByRole("button", { name: /trust this key/i })).not.toBeInTheDocument();
+});
+
+test("a whitespace-only password is not sent on edit", async () => {
+  vi.spyOn(api, "get").mockResolvedValue(accounts);
+  const put = vi.spyOn(api, "put").mockResolvedValue(accounts[2]);
+  renderPage();
+  await userEvent.click(await screen.findByRole("button", { name: "Edit nas" }));
+  const dialog = screen.getByRole("dialog");
+  await userEvent.type(within(dialog).getByLabelText(/^password/i), "   ");
+  await userEvent.click(within(dialog).getByRole("button", { name: /^save/i }));
+  await waitFor(() => expect(put).toHaveBeenCalled());
+  expect((put.mock.calls[0][1] as { secrets: unknown }).secrets).toEqual({});
+});

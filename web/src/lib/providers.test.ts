@@ -81,3 +81,14 @@ test("validateAccount mirrors backend rules", () => {
   expect(validateAccount("gdrive", { name: "g", client_id: "id", client_secret: "s", folder_name: "a/b" }, { secretsSet: {} }).folder_name)
     .toMatch(/slash/);
 });
+
+test("whitespace-only secrets count as blank", () => {
+  const p = buildPayload("ftp", { ...defaultValues("ftp"), name: "f", host: "h", username: "u", remote_dir: "/", password: "   " });
+  expect(p.secrets).toEqual({});
+  const errs = validateAccount("ftp", { ...defaultValues("ftp"), name: "f", host: "h", username: "u", remote_dir: "/", password: "  " }, {
+    secretsSet: {},
+  });
+  expect(errs.password).toMatch(/required/i);
+  // A non-blank secret is sent verbatim (no trimming of real values).
+  expect(buildPayload("ftp", { ...defaultValues("ftp"), password: " pw " }).secrets).toEqual({ password: " pw " });
+});
