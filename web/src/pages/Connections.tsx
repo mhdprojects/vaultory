@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type Connection, type HealthResult, api, inUseJobs } from "@/lib/api";
+import { type Connection, type HealthResult, api, errorMessage, inUseJobs } from "@/lib/api";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { StatusBadge } from "@/components/StatusBadge";
 import { ConnectionForm } from "@/components/ConnectionForm";
@@ -10,10 +12,12 @@ import { relativeTime } from "@/lib/format";
 function ConnectionRow({
   c,
   onEdit,
+  onDuplicate,
   onDelete,
 }: {
   c: Connection;
   onEdit: () => void;
+  onDuplicate: () => void;
   onDelete: () => void;
 }) {
   const qc = useQueryClient();
@@ -62,11 +66,71 @@ function ConnectionRow({
         <Button type="button" variant="outline" size="sm" onClick={onEdit} aria-label={`Edit ${c.name}`}>
           Edit
         </Button>
+        <Button type="button" variant="outline" size="sm" onClick={onDuplicate} aria-label={`Duplicate ${c.name}`}>
+          Duplicate
+        </Button>
         <Button type="button" variant="outline" size="sm" onClick={onDelete} aria-label={`Delete ${c.name}`}>
           Delete
         </Button>
       </div>
     </li>
+  );
+}
+
+/** Copies host/port/user/TLS and the stored password on the server; the user only supplies a new name and database. */
+function DuplicateDialog({ connection, onClose }: { connection: Connection; onClose: () => void }) {
+  const qc = useQueryClient();
+  const [name, setName] = useState(`${connection.name} copy`);
+  const [database, setDatabase] = useState("");
+  const dup = useMutation({
+    mutationFn: () => api.post(`/connections/${connection.id}/duplicate`, { name: name.trim(), database_name: database.trim() }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["connections"] });
+      void qc.invalidateQueries({ queryKey: ["dashboard"] });
+      onClose();
+    },
+  });
+  const ready = name.trim() !== "" && database.trim() !== "";
+  return (
+    <Dialog open onOpenChange={(open) => !open && !dup.isPending && onClose()}>
+      <DialogContent>
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (ready && !dup.isPending) dup.mutate();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>Duplicate database connection</DialogTitle>
+            <DialogDescription>
+              Uses the same server, user, TLS settings and password as <b>{connection.name}</b>. Only the name and database differ.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            <Label htmlFor="dup-name">Name</Label>
+            <Input id="dup-name" value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="dup-database">Database name</Label>
+            <Input id="dup-database" value={database} onChange={(e) => setDatabase(e.target.value)} placeholder={connection.database_name} />
+          </div>
+          {dup.error && (
+            <p role="alert" className="text-sm text-red-600">
+              {errorMessage(dup.error)}
+            </p>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={onClose} disabled={dup.isPending}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={!ready || dup.isPending}>
+              {dup.isPending ? "Duplicating…" : "Duplicate"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -122,6 +186,7 @@ function DeleteDialog({ connection, onClose }: { connection: Connection; onClose
 export default function Connections() {
   const [editing, setEditing] = useState<Connection | "new" | null>(null);
   const [deleting, setDeleting] = useState<Connection | null>(null);
+  const [duplicating, setDuplicating] = useState<Connection | null>(null);
   // Key ["connections"] is invalidated by SSE health events (src/lib/events.ts).
   const q = useQuery({ queryKey: ["connections"], queryFn: () => api.get<Connection[]>("/connections") });
 
@@ -146,7 +211,13 @@ export default function Connections() {
       {q.data && (
         <ul className="divide-y rounded-lg border bg-white">
           {q.data.map((c) => (
-            <ConnectionRow key={c.id} c={c} onEdit={() => setEditing(c)} onDelete={() => setDeleting(c)} />
+            <ConnectionRow
+              key={c.id}
+              c={c}
+              onEdit={() => setEditing(c)}
+              onDuplicate={() => setDuplicating(c)}
+              onDelete={() => setDeleting(c)}
+            />
           ))}
           {q.data.length === 0 && <li className="p-6 text-sm text-slate-500">No databases yet.</li>}
         </ul>
@@ -158,6 +229,7 @@ export default function Connections() {
           onClose={() => setEditing(null)}
         />
       )}
+      {duplicating && <DuplicateDialog key={duplicating.id} connection={duplicating} onClose={() => setDuplicating(null)} />}
       {deleting && <DeleteDialog connection={deleting} onClose={() => setDeleting(null)} />}
     </div>
   );

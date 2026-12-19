@@ -102,6 +102,7 @@ func NewRouter(d Deps) http.Handler {
 						r.Put("/", ch.update)
 						r.Delete("/", ch.delete)
 						r.Post("/health-check", ch.checkNow)
+						r.Post("/duplicate", ch.duplicate)
 						r.Get("/health", ch.history)
 					})
 				})

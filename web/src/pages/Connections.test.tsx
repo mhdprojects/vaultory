@@ -181,3 +181,33 @@ test("delete of a connection in use lists the jobs that use it", async () => {
   expect(within(alert).getByText("Nightly PG")).toBeInTheDocument();
   expect(within(alert).getByText("Hourly")).toBeInTheDocument();
 });
+
+test("'Duplicate' asks only for name and database, and posts to the duplicate endpoint", async () => {
+  vi.spyOn(api, "get").mockResolvedValue([conn]);
+  const post = vi.spyOn(api, "post").mockResolvedValue({});
+  renderPage();
+  await userEvent.click(await screen.findByRole("button", { name: /duplicate prod-pg/i }));
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).queryByLabelText(/password/i)).not.toBeInTheDocument();
+  const submit = within(dialog).getByRole("button", { name: /^duplicate$/i });
+  expect(submit).toBeDisabled(); // database is required
+  await userEvent.clear(within(dialog).getByLabelText("Name"));
+  await userEvent.type(within(dialog).getByLabelText("Name"), "prod-pg-2");
+  await userEvent.type(within(dialog).getByLabelText("Database name"), "otherdb");
+  await userEvent.click(submit);
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith("/connections/c1/duplicate", { name: "prod-pg-2", database_name: "otherdb" }),
+  );
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+});
+
+test("'Duplicate' shows the backend error and stays open", async () => {
+  vi.spyOn(api, "get").mockResolvedValue([conn]);
+  vi.spyOn(api, "post").mockRejectedValue(new ApiError(409, "name_taken", "name already in use"));
+  renderPage();
+  await userEvent.click(await screen.findByRole("button", { name: /duplicate prod-pg/i }));
+  const dialog = await screen.findByRole("dialog");
+  await userEvent.type(within(dialog).getByLabelText("Database name"), "otherdb");
+  await userEvent.click(within(dialog).getByRole("button", { name: /^duplicate$/i }));
+  expect(await within(dialog).findByRole("alert")).toHaveTextContent(/name already in use/);
+});

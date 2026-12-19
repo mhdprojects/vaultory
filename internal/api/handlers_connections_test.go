@@ -141,3 +141,27 @@ func TestHealthCheckEndpoints(t *testing.T) {
 		t.Fatalf("missing: %d", r.Code)
 	}
 }
+
+func TestConnectionDuplicate(t *testing.T) {
+	e := newFullEnv(t)
+	c := e.login(t)
+	src := decodeID(t, e.do(t, "POST", "/api/v1/connections", pgBody, true, c))
+	url := "/api/v1/connections/" + src + "/duplicate"
+	r := e.do(t, "POST", url, `{"name":"prod-pg-copy","database_name":"otherdb"}`, true, c)
+	if r.Code != 201 || strings.Contains(r.Raw, "s3cret") ||
+		!strings.Contains(r.Raw, `"database_name":"otherdb"`) || !strings.Contains(r.Raw, `"password_set":true`) {
+		t.Fatalf("duplicate: %d %s", r.Code, r.Raw)
+	}
+	if r := e.do(t, "POST", url, `{"name":"prod-pg-copy","database_name":"x"}`, true, c); r.Code != 409 {
+		t.Fatalf("name taken: %d %s", r.Code, r.Raw)
+	}
+	if r := e.do(t, "POST", url, `{"name":"n2","database_name":""}`, true, c); r.Code != 422 {
+		t.Fatalf("empty database: %d %s", r.Code, r.Raw)
+	}
+	if r := e.do(t, "POST", "/api/v1/connections/nope/duplicate", `{"name":"n3","database_name":"x"}`, true, c); r.Code != 404 {
+		t.Fatalf("unknown source: %d", r.Code)
+	}
+	if r := e.do(t, "POST", url, `{"name":"n4","database_name":"x"}`, true); r.Code != 401 {
+		t.Fatalf("no auth: %d", r.Code)
+	}
+}

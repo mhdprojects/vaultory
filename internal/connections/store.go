@@ -234,6 +234,20 @@ func (s *Store) Create(ctx context.Context, in Input) (Connection, error) {
 }
 
 // Get gagal dengan ErrSecretsUnreadable bila password tersimpan tidak terbaca.
+// Duplicate membuat koneksi baru dari koneksi yang ada: semua pengaturan (host, port, user, password, TLS, health, ...)
+// disalin di server, hanya nama dan nama database yang diganti. Password tidak pernah keluar dari server.
+// Password sumber tidak terbaca → ErrSecretsUnreadable (perbaiki dulu lewat Edit).
+func (s *Store) Duplicate(ctx context.Context, srcID, name, database string) (Connection, error) {
+	src, err := s.Get(ctx, srcID)
+	if err != nil {
+		return Connection{}, err
+	}
+	enabled := src.HealthEnabled
+	return s.Create(ctx, Input{Name: name, Type: src.Type, Host: src.Host, Port: src.Port, Username: src.Username,
+		Password: src.Password, Database: database, TLSMode: src.TLSMode, ToolDir: src.ToolDir,
+		HealthEnabled: &enabled, HealthIntervalSeconds: src.HealthIntervalSeconds})
+}
+
 func (s *Store) Get(ctx context.Context, id string) (Connection, error) { return s.get(ctx, id, false) }
 
 // GetTolerant seperti Get, tetapi password yang tidak terbaca ditandai PasswordUnreadable (untuk UI/perbaikan).

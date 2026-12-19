@@ -77,6 +77,25 @@ func (h connectionHandlers) create(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusCreated, v)
 }
 
+// duplicate menyalin koneksi (termasuk password, di server) dengan nama dan database baru.
+func (h connectionHandlers) duplicate(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name     string `json:"name"`
+		Database string `json:"database_name"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	c, err := h.conns.Duplicate(r.Context(), chi.URLParam(r, "id"), in.Name, in.Database)
+	if err != nil {
+		mapStoreError(w, r, err)
+		return
+	}
+	h.health.CheckNow(r.Context(), c.ID, c.Target())
+	v, _ := h.view(r, c)
+	writeJSON(w, r, http.StatusCreated, v)
+}
+
 func (h connectionHandlers) update(w http.ResponseWriter, r *http.Request) {
 	var in connections.Input
 	if !decodeJSON(w, r, &in) {

@@ -145,3 +145,40 @@ func TestTargetFromInput(t *testing.T) {
 		t.Fatalf("%+v", tg)
 	}
 }
+
+func TestDuplicateCopiesSettingsAndPassword(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+	in := pgInput("prod-pg")
+	in.Host, in.Port, in.TLSMode = "db.example", 6543, "require"
+	off := false
+	in.HealthEnabled, in.HealthIntervalSeconds = &off, 600
+	src, err := s.Create(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dup, err := s.Duplicate(ctx, src.ID, "prod-pg-2", "otherdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dup.ID == src.ID || dup.Name != "prod-pg-2" || dup.Database != "otherdb" {
+		t.Fatalf("name/db/id: %+v", dup)
+	}
+	if dup.Host != "db.example" || dup.Port != 6543 || dup.TLSMode != "require" || dup.Username != "backup" ||
+		dup.HealthEnabled || dup.HealthIntervalSeconds != 600 {
+		t.Fatalf("settings not copied: %+v", dup)
+	}
+	got, err := s.Get(ctx, dup.ID)
+	if err != nil || got.Password != "s3cret" {
+		t.Fatalf("password not copied: %v %q", err, got.Password)
+	}
+	if _, err := s.Duplicate(ctx, src.ID, "prod-pg", "x"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("name taken: %v", err)
+	}
+	if _, err := s.Duplicate(ctx, src.ID, "n3", ""); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty database: %v", err)
+	}
+	if _, err := s.Duplicate(ctx, "nope", "n4", "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown source: %v", err)
+	}
+}
