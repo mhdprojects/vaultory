@@ -253,3 +253,96 @@ export interface Dashboard {
   tracked_bytes: number;
   health: { healthy: number; degraded: number; unhealthy: number; unknown: number };
 }
+
+// ---- jobs (internal/jobs/model.go Input, internal/backup/files/config.go Config) ----
+/** files_config of a files job. Unknown keys are rejected by the backend (DisallowUnknownFields). */
+export interface FilesConfig {
+  /** Absolute paths on the server running Vaultory. */
+  paths: string[];
+  include: string[];
+  exclude: string[];
+  include_hidden: boolean;
+  symlinks: "skip" | "follow";
+  fail_on_read_error: boolean;
+}
+/** Body of POST /jobs and PUT /jobs/{id}. PUT has replace semantics: always send every field. */
+export interface JobInput {
+  name: string;
+  description: string;
+  job_type: "database" | "files";
+  /** Only for database jobs. */
+  connection_id?: string;
+  /** Only for files jobs. */
+  files_config?: FilesConfig;
+  zip_level: number;
+  schedule_cron: string;
+  timezone: string;
+  allow_overlap: boolean;
+  retention_keep_last: number | null;
+  retention_keep_days: number | null;
+  enabled: boolean;
+  destinations: JobDestination[];
+}
+/** Validation limits from internal/jobs/validate.go. */
+export const JOB_LIMITS = { maxName: 64, maxDescription: 500, maxDestinations: 20, maxKeepLast: 10000, maxKeepDays: 36500 } as const;
+
+/** Rebuilds the full update input from a stored job (used by the enabled toggle). */
+export function jobToInput(j: Job, patch: Partial<JobInput> = {}): JobInput {
+  const out: JobInput = {
+    name: j.name,
+    description: j.description,
+    job_type: j.job_type,
+    zip_level: j.zip_level,
+    schedule_cron: j.schedule_cron,
+    timezone: j.timezone,
+    allow_overlap: j.allow_overlap,
+    retention_keep_last: j.retention_keep_last ?? null,
+    retention_keep_days: j.retention_keep_days ?? null,
+    enabled: j.enabled,
+    destinations: j.destinations.map((d) => ({ account_id: d.account_id, remote_dir: d.remote_dir })),
+  };
+  if (j.job_type === "database") out.connection_id = j.connection_id ?? "";
+  else out.files_config = j.files_config as FilesConfig;
+  return { ...out, ...patch };
+}
+
+// ---- retention (internal/retention/service.go; GET /jobs/{id}/retention-preview returns Candidate[]) ----
+export interface RetentionCandidate {
+  destination_id: string;
+  execution_id: string;
+  account_id: string;
+  account_name: string;
+  object_key: string;
+  created_at: string;
+}
+/** POST /jobs/{id}/retention-apply. */
+export interface RetentionResult {
+  deleted: number;
+  errors: string[];
+}
+/** retention.maxDeletesPerRun: one apply deletes at most this many objects (oldest first). */
+export const RETENTION_MAX_DELETES_PER_RUN = 500;
+
+/** POST /executions/{id}/cancel: status is the re-read status (a running execution may still end differently). */
+export interface CancelResult {
+  cancel_requested: boolean;
+  status?: ExecStatus;
+}
+
+const FRIENDLY: Record<string, string> = {
+  overlap: "Job already has a queued or running execution",
+  busy: "Job has queued or running executions; wait for them to finish or cancel them first",
+  no_artifact: "No staged artifact is available anymore; run the job again",
+  invalid_state: "This action is not allowed in the execution's current state",
+  not_found: "Not found: it may have been deleted",
+};
+
+/** User-facing message for an error from api.* (friendly text for known codes, backend message otherwise). */
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 499) return "Request was cancelled";
+    return FRIENDLY[err.code] ?? err.message;
+  }
+  if (err instanceof TypeError) return "Cannot reach the server; check your connection";
+  return err instanceof Error ? err.message : String(err);
+}
