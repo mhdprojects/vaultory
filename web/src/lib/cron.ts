@@ -43,7 +43,7 @@ function fields(expr: string): string[] | null {
 export function describeCron(expr: string): string {
   const e = expr.trim();
   if (!e) return "Manual only";
-  switch (e.toLowerCase()) {
+  switch (e) {
     case "@hourly":
       return "Every hour";
     case "@daily":
@@ -57,8 +57,7 @@ export function describeCron(expr: string): string {
     case "@annually":
       return "Yearly on 1 January at 00:00";
   }
-  const every = /^@every\s+(\S+)$/i.exec(e);
-  if (every) return `Every ${every[1]}`;
+  if (e.startsWith("@every ")) return `Every ${e.slice("@every ".length)}`;
   const f = fields(e);
   if (!f) return e;
   const [m, h, dom, mon, dow] = f;
@@ -67,7 +66,7 @@ export function describeCron(expr: string): string {
   if (!minuteOk(m) || !hourOk(h)) return e;
   const at = `${pad(Number(h))}:${pad(Number(m))}`;
   if (dow === "*") return `Daily at ${at}`;
-  if (/^[0-7]$/.test(dow)) return `Weekly on ${DAYS[Number(dow)]} at ${at}`;
+  if (/^[0-6]$/.test(dow)) return `Weekly on ${DAYS[Number(dow)]} at ${at}`;
   return e;
 }
 
@@ -95,10 +94,66 @@ const UNIT_SECONDS: Record<string, number> = { ns: 1e-9, us: 1e-6, "µs": 1e-6, 
 
 /** Parses a Go duration ("1h30m", "90s") into seconds; null when it is not one. */
 function goDurationSeconds(s: string): number | null {
-  if (!/^(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+$/.test(s)) return null;
+  if (s === "0") return 0;
+  const m = /^([+-]?)((?:(?:\d+\.?\d*|\.\d+)(?:ns|us|µs|μs|ms|s|m|h))+)$/.exec(s);
+  if (!m) return null;
   let total = 0;
-  for (const [, n, , unit] of s.matchAll(/(\d+(\.\d+)?)(ns|us|µs|ms|s|m|h)/g)) total += Number(n) * UNIT_SECONDS[unit];
-  return total;
+  for (const [, n, unit] of m[2].matchAll(/(\d+\.?\d*|\.\d+)(ns|us|µs|μs|ms|s|m|h)/g)) total += Number(n) * UNIT_SECONDS[unit === "μs" ? "µs" : unit];
+  return m[1] === "-" ? -total : total;
+}
+
+interface FieldSpec {
+  name: string;
+  min: number;
+  max: number;
+  names?: Record<string, number>;
+}
+const MONTH_NAMES = Object.fromEntries(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].map((n, i) => [n, i + 1]));
+const DOW_NAMES = Object.fromEntries(["sun", "mon", "tue", "wed", "thu", "fri", "sat"].map((n, i) => [n, i]));
+// Bounds of robfig/cron v3.0.1 (spec.go): note day-of-week is 0-6, so 7 is rejected.
+const FIELD_SPECS: FieldSpec[] = [
+  { name: "minute", min: 0, max: 59 },
+  { name: "hour", min: 0, max: 23 },
+  { name: "day of month", min: 1, max: 31 },
+  { name: "month", min: 1, max: 12, names: MONTH_NAMES },
+  { name: "day of week", min: 0, max: 6, names: DOW_NAMES },
+];
+
+function intOrName(s: string, spec: FieldSpec): number | null {
+  const named = spec.names?.[s.toLowerCase()];
+  if (named !== undefined) return named;
+  return /^\d+$/.test(s) ? Number(s) : null;
+}
+
+/** Mirrors robfig getField/getRange: comma lists of *, ?, N, N-M, each with an optional /step. */
+function fieldError(field: string, spec: FieldSpec): string | null {
+  const bad = `Invalid ${spec.name} field "${field}"`;
+  for (const expr of field.split(",").filter((x) => x !== "")) {
+    const rangeAndStep = expr.split("/");
+    if (rangeAndStep.length > 2) return bad;
+    const lowHigh = rangeAndStep[0].split("-");
+    let start: number;
+    let end: number;
+    if (lowHigh[0] === "*" || lowHigh[0] === "?") {
+      if (lowHigh.length > 1) return bad;
+      start = spec.min;
+      end = spec.max;
+    } else {
+      if (lowHigh.length > 2) return bad;
+      const a = intOrName(lowHigh[0], spec);
+      const b = lowHigh.length === 2 ? intOrName(lowHigh[1], spec) : a;
+      if (a === null || b === null) return bad;
+      start = a;
+      end = b;
+    }
+    if (rangeAndStep.length === 2) {
+      if (!/^\d+$/.test(rangeAndStep[1]) || Number(rangeAndStep[1]) === 0) return `${bad}: step must be a positive number`;
+      if (lowHigh.length === 1) end = spec.max; // "N/step" means "N-max/step"
+    }
+    if (start < spec.min || end > spec.max) return `${bad}: ${spec.name} must be between ${spec.min} and ${spec.max}`;
+    if (start > end) return `${bad}: range start is after its end`;
+  }
+  return null;
 }
 
 /** Returns a message when the expression cannot be valid for the backend parser, otherwise null. */
@@ -108,30 +163,55 @@ export function cronError(expr: string): string | null {
   if (e.length > 100) return "Cron expression must be at most 100 characters";
   if (/^(CRON_)?TZ=/i.test(e)) return "Do not put TZ= in the expression; use the timezone field";
   if (e.startsWith("@")) {
-    if (DESCRIPTORS.has(e.toLowerCase())) return null;
-    const every = /^@every\s+(\S+)$/i.exec(e);
-    if (!every) return "Unknown descriptor; use @hourly, @daily, @weekly, @monthly, @yearly or @every <duration>";
-    const secs = goDurationSeconds(every[1]);
+    // robfig matches descriptors case-sensitively and expects exactly "@every " before a Go duration.
+    if (DESCRIPTORS.has(e)) return null;
+    if (!e.startsWith("@every ")) return "Unknown descriptor; use @hourly, @daily, @weekly, @monthly, @yearly or @every <duration> (lowercase)";
+    const secs = goDurationSeconds(e.slice("@every ".length));
     if (secs === null) return "@every needs a duration such as 15m or 1h30m";
     if (secs < 60) return "The interval must be at least 1 minute";
     return null;
   }
   const f = e.split(/\s+/);
   if (f.length !== 5) return "Use 5 fields: minute hour day-of-month month day-of-week (no seconds)";
-  if (!f.every((x) => /^[0-9A-Za-z*?,/-]+$/.test(x))) return "Cron fields may only contain digits, names, * ? , / and -";
+  for (let i = 0; i < 5; i++) {
+    const msg = fieldError(f[i], FIELD_SPECS[i]);
+    if (msg) return msg;
+  }
   return null;
 }
 
-/** IANA timezone names accepted by Go's time.LoadLocation (which also rejects "Local"). */
+let supportedZones: Set<string> | null | undefined;
+function supported(): Set<string> | null {
+  if (supportedZones === undefined) {
+    try {
+      const fn = (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf;
+      supportedZones = fn ? new Set(fn("timeZone")) : null;
+    } catch {
+      supportedZones = null;
+    }
+  }
+  return supportedZones;
+}
+
+/**
+ * IANA timezone names as Go's time.LoadLocation accepts them: exact case (the embedded tzdata lookup is
+ * case-sensitive), no "Local", no numeric offsets such as +07:00 (Intl accepts those, Go does not).
+ */
 export function isValidTimeZone(tz: string): boolean {
   const t = tz.trim();
-  if (!t || t.length > 64 || t.toLowerCase() === "local") return false;
+  if (!t || t.length > 64 || t === "Local" || !/^[A-Za-z][A-Za-z0-9_+\-/]*$/.test(t)) return false;
+  if (t === "UTC") return true;
+  let resolved: string;
   try {
-    new Intl.DateTimeFormat("en", { timeZone: t });
-    return true;
+    resolved = new Intl.DateTimeFormat("en", { timeZone: t }).resolvedOptions().timeZone;
   } catch {
     return false;
   }
+  if (resolved === t || supported()?.has(t)) return true;
+  // Intl canonicalises case ("asia/jakarta" -> "Asia/Jakarta"); Go would not find that file.
+  if (resolved.toLowerCase() === t.toLowerCase()) return false;
+  // A link name (e.g. Asia/Calcutta -> Asia/Kolkata): accept only the conventional capitalised spelling.
+  return t.split("/").every((seg) => /^[A-Z]/.test(seg));
 }
 
 export function defaultTimeZone(): string {

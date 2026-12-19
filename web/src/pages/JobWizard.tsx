@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
@@ -202,7 +202,22 @@ function retentionText(keepLast: string, keepDays: string): string {
   return parts.length ? parts.join(" and ") + " (per destination)" : "Keep everything";
 }
 
-function JobForm({ job, connections, accounts }: { job: Job | null; connections: Connection[]; accounts: StorageAccount[] }) {
+/** Normalises an optional whole-number input for comparison with the saved value ("" = no limit). */
+const normInt = (v: string) => (v.trim() === "" ? "" : String(Number(v.trim())));
+
+function JobForm({
+  job,
+  savedJob,
+  connections,
+  accounts,
+}: {
+  /** Snapshot the form is seeded from (fetched fresh after mount, never re-seeded). */
+  job: Job | null;
+  /** Latest server copy, for the retention panel. */
+  savedJob: Job | null;
+  connections: Connection[];
+  accounts: StorageAccount[];
+}) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const isEdit = job !== null;
@@ -278,7 +293,14 @@ function JobForm({ job, connections, accounts }: { job: Job | null; connections:
   const connName = connections.find((c) => c.id === values.connection_id)?.name;
   const issueCount = Object.keys(errors).length;
 
+  const saved = savedJob ?? job;
+  const retentionUnsaved =
+    saved !== null &&
+    (normInt(values.keep_last) !== normInt(String(saved.retention_keep_last ?? "")) ||
+      normInt(values.keep_days) !== normInt(String(saved.retention_keep_days ?? "")));
+
   return (
+    <>
     <form ref={formRef} noValidate onSubmit={onSubmit} className="space-y-6">
       <fieldset className="space-y-4 rounded-lg border bg-white p-4">
         {stepHeader(STEPS[0])}
@@ -563,10 +585,12 @@ function JobForm({ job, connections, accounts }: { job: Job | null; connections:
         </div>
       </section>
     </form>
+    {saved && <RetentionPanel job={saved} unsaved={retentionUnsaved} />}
+    </>
   );
 }
 
-function RetentionPanel({ job }: { job: Job }) {
+function RetentionPanel({ job, unsaved }: { job: Job; unsaved: boolean }) {
   const qc = useQueryClient();
   const [requested, setRequested] = useState(false);
   const [confirming, setConfirming] = useState(false);
@@ -607,12 +631,16 @@ function RetentionPanel({ job }: { job: Job }) {
       <p className="text-sm text-slate-600">
         Retention runs automatically after each successful backup. You can preview and apply it now using the{" "}
         <b>saved</b> settings ({hasPolicy ? retentionText(String(job.retention_keep_last ?? ""), String(job.retention_keep_days ?? "")) : "no policy set"}).
-        Save the job first if you changed them above.
       </p>
+      {unsaved && (
+        <p className="rounded-md border border-amber-200 bg-amber-50 p-2 text-sm text-amber-800">
+          You have unsaved retention changes above. Save the job before previewing or applying retention.
+        </p>
+      )}
       <Button
         type="button"
         variant="outline"
-        disabled={!hasPolicy || preview.isFetching || apply.isPending}
+        disabled={unsaved || !hasPolicy || preview.isFetching || apply.isPending}
         onClick={() => {
           setResult(null);
           apply.reset();
@@ -657,7 +685,7 @@ function RetentionPanel({ job }: { job: Job }) {
               </tbody>
             </table>
           </div>
-          <Button type="button" variant="destructive" disabled={apply.isPending || preview.isFetching} onClick={() => setConfirming(true)}>
+          <Button type="button" variant="destructive" disabled={unsaved || apply.isPending || preview.isFetching} onClick={() => !unsaved && setConfirming(true)}>
             Apply retention now…
           </Button>
         </div>
@@ -711,7 +739,17 @@ export default function JobWizard() {
   const isEdit = id !== undefined;
   const conns = useQuery({ queryKey: ["connections"], queryFn: () => api.get<Connection[]>("/connections") });
   const accs = useQuery({ queryKey: ["storage-accounts"], queryFn: () => api.get<StorageAccount[]>("/storage-accounts") });
-  const job = useQuery({ queryKey: ["jobs", id], queryFn: () => api.get<Job>(`/jobs/${id}`), enabled: isEdit });
+  // Always refetch on mount: a cached copy may predate changes made elsewhere (e.g. the enabled toggle on the
+  // Jobs list), and the form submits a full PUT, so seeding it from stale data would silently revert them.
+  const job = useQuery({ queryKey: ["jobs", id], queryFn: () => api.get<Job>(`/jobs/${id}`), enabled: isEdit, refetchOnMount: "always" });
+  const [seed, setSeed] = useState<Job | null>(null);
+  const freshJob = job.isFetchedAfterMount && !job.isFetching ? job.data : undefined;
+  // Ignore a seed left over from another job when navigating between /jobs/:id routes.
+  const current = seed && seed.id === id ? seed : null;
+  useEffect(() => {
+    // Seed once per job; later refetches must not overwrite what the user is typing.
+    if (isEdit && !current && freshJob && freshJob.id === id) setSeed(freshJob);
+  }, [isEdit, current, freshJob, id]);
 
   const title = <h1 className="text-xl font-semibold">{isEdit ? "Edit job" : "New job"}</h1>;
   if (isEdit && job.isError) {
@@ -739,7 +777,7 @@ export default function JobWizard() {
       </div>
     );
   }
-  if (!conns.data || !accs.data || (isEdit && !job.data)) {
+  if (!conns.data || !accs.data || (isEdit && !current)) {
     return (
       <div className="space-y-4">
         {title}
@@ -752,8 +790,13 @@ export default function JobWizard() {
   return (
     <div className="space-y-6">
       {title}
-      <JobForm key={id ?? "new"} job={isEdit ? job.data! : null} connections={conns.data} accounts={accs.data} />
-      {isEdit && job.data && <RetentionPanel job={job.data} />}
+      <JobForm
+        key={id ?? "new"}
+        job={isEdit ? current : null}
+        savedJob={isEdit ? (job.data ?? current) : null}
+        connections={conns.data}
+        accounts={accs.data}
+      />
     </div>
   );
 }

@@ -49,3 +49,33 @@ test("isValidTimeZone accepts IANA names only", () => {
   expect(isValidTimeZone("Mars/Base")).toBe(false);
   expect(isValidTimeZone("")).toBe(false);
 });
+
+test("cronError mirrors robfig/cron v3.0.1 strictly", () => {
+  // descriptors are case-sensitive and @every takes exactly one space before a Go duration
+  expect(cronError("@DAILY")).not.toBeNull();
+  expect(cronError("@every  1h")).not.toBeNull();
+  expect(cronError("@every 1x")).not.toBeNull();
+  expect(cronError("@every 2m")).toBeNull();
+  // numeric bounds: minute 0-59, hour 0-23, dom 1-31, month 1-12, dow 0-6 (7 is rejected by v3.0.1)
+  expect(cronError("60 * * * *")).toMatch(/minute/i);
+  expect(cronError("0 24 * * *")).toMatch(/hour/i);
+  expect(cronError("0 0 0 * *")).toMatch(/day of month/i);
+  expect(cronError("0 0 32 * *")).toMatch(/day of month/i);
+  expect(cronError("0 0 * 13 *")).toMatch(/month/i);
+  expect(cronError("0 0 * * 7")).toMatch(/day of week/i);
+  expect(cronError("0 0 * * 5-2")).not.toBeNull();
+  expect(cronError("*/0 * * * *")).not.toBeNull();
+  expect(cronError("0 0 * * FOO")).not.toBeNull();
+  // valid forms keep passing
+  expect(cronError("0,30 8-18/2 1-15 jan-jun mon-fri")).toBeNull();
+  expect(cronError("5/15 * ? * SUN")).toBeNull();
+  expect(cronError("0 0 1 DEC *")).toBeNull();
+});
+
+test("isValidTimeZone requires the exact IANA spelling and rejects offsets", () => {
+  expect(isValidTimeZone("asia/jakarta")).toBe(false);
+  expect(isValidTimeZone("utc")).toBe(false);
+  expect(isValidTimeZone("+07:00")).toBe(false);
+  expect(isValidTimeZone("America/New_York")).toBe(true);
+  expect(isValidTimeZone("Etc/GMT+7")).toBe(true);
+});

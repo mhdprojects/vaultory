@@ -159,16 +159,19 @@ const candidates = [
   { destination_id: "d2", execution_id: "e2", account_id: "a2", account_name: "gdrive-2", object_key: "pg/old-2.zip", created_at: "2026-01-02T00:00:00Z" },
 ];
 
-function renderEdit() {
+function renderEdit(
+  serverJob: typeof job = job,
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   vi.spyOn(api, "get").mockImplementation(async (p: string) => {
     if (p.startsWith("/connections")) return conns as any;
     if (p.startsWith("/storage-accounts")) return accs as any;
     if (p === "/jobs/j1/retention-preview") return candidates as any;
-    if (p === "/jobs/j1") return job as any;
+    if (p === "/jobs/j1") return serverJob as any;
     throw new Error(`unexpected GET ${p}`);
   });
   render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={["/jobs/j1"]}>
         <Routes>
           <Route path="/jobs/:id" element={<JobWizard />} />
@@ -234,4 +237,39 @@ test("retention apply requires a preview and an explicit confirmation stating th
   expect(await screen.findByText(/deleted 1 object/i)).toBeInTheDocument();
   expect(screen.getByText(/pg\/old-2.zip: quota/)).toBeInTheDocument();
   expect(post).toHaveBeenCalledTimes(1);
+});
+
+test("edit waits for a fresh job instead of seeding the form from a stale cache", async () => {
+  // Cache still says enabled=true (e.g. loaded before the list toggle), the server already has enabled=false.
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 60_000 } } });
+  qc.setQueryData(["jobs", "j1"], { ...job, enabled: true });
+  renderEdit({ ...job, enabled: false }, qc);
+  const put = vi.spyOn(api, "put").mockResolvedValue(job);
+  await screen.findByDisplayValue("Nightly PG");
+  expect(screen.getByRole("checkbox", { name: /enabled/i })).not.toBeChecked();
+  await userEvent.click(screen.getByRole("button", { name: /save job/i }));
+  await waitFor(() => expect(put).toHaveBeenCalled());
+  expect((put.mock.calls[0][1] as any).enabled).toBe(false);
+});
+
+test("retention preview and apply are blocked while retention edits are unsaved", async () => {
+  renderEdit();
+  vi.spyOn(api, "post").mockResolvedValue({ deleted: 0, errors: [] });
+  await screen.findByDisplayValue("Nightly PG");
+  await userEvent.click(screen.getByRole("button", { name: /preview retention/i }));
+  expect(await screen.findByText("pg/old-1.zip")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /apply retention/i })).toBeEnabled();
+
+  const keepLast = screen.getByLabelText(/keep last/i);
+  await userEvent.clear(keepLast);
+  await userEvent.type(keepLast, "5");
+  expect(screen.getByText(/unsaved retention changes/i)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /apply retention/i })).toBeDisabled();
+  expect(screen.getByRole("button", { name: /preview retention/i })).toBeDisabled();
+
+  // back to the saved value: unblocked again
+  await userEvent.clear(keepLast);
+  await userEvent.type(keepLast, "3");
+  expect(screen.queryByText(/unsaved retention changes/i)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /apply retention/i })).toBeEnabled();
 });

@@ -100,3 +100,45 @@ test("unknown execution shows not found", async () => {
   );
   expect(await screen.findByText(/execution not found/i)).toBeInTheDocument();
 });
+
+describe("live updates", () => {
+  beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
+  afterEach(() => vi.useRealTimers());
+
+  const running = { ...detail, status: "running", stage: "uploading", finished_at: null, error_message: "" };
+  const log = (id: number, message: string) => ({ id, ts: "2026-01-01T00:00:02Z", level: "info", stage: "uploading", message });
+
+  test("logs are fetched incrementally with ?after=<last id>", async () => {
+    const get = vi.spyOn(api, "get").mockImplementation(async (p: string) => {
+      if (p === "/executions/e1/logs") return [log(1, "first"), log(2, "second")] as any;
+      if (p === "/executions/e1/logs?after=2") return [log(3, "third")] as any;
+      if (p.startsWith("/executions/e1/logs?after=")) return [] as any;
+      return running as any;
+    });
+    renderPage();
+    expect(await screen.findByText(/second/)).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(await screen.findByText(/third/)).toBeInTheDocument();
+    expect(get).toHaveBeenCalledWith("/executions/e1/logs?after=2");
+    // the full log was requested only once; later polls only ask for newer entries
+    expect(get.mock.calls.filter(([p]) => p === "/executions/e1/logs")).toHaveLength(1);
+    expect(screen.getAllByText(/first/)).toHaveLength(1);
+  });
+
+  test("polling stops once the execution is no longer queued/running", async () => {
+    let calls = 0;
+    const get = vi.spyOn(api, "get").mockImplementation(async (p: string) => {
+      if (p.includes("/logs")) return [] as any;
+      calls++;
+      return (calls === 1 ? running : { ...detail, status: "succeeded", error_message: "" }) as any;
+    });
+    renderPage();
+    await screen.findByText("gdrive-1");
+    await vi.advanceTimersByTimeAsync(3100);
+    await waitFor(() => expect(screen.queryByRole("button", { name: /cancel execution/i })).not.toBeInTheDocument());
+    const detailCalls = () => get.mock.calls.filter(([p]) => p === "/executions/e1").length;
+    const before = detailCalls();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(detailCalls()).toBe(before);
+  });
+});
