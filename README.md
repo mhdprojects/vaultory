@@ -65,6 +65,22 @@ This builds the frontend and cross-compiles for linux/windows on amd64/arm64 int
 
 ## Deployment
 
+Clone the repo on the server (needs `git`, `go`, and `node`/`npm`), then run the deploy script. The same command installs the service the first time and updates it afterwards:
+
+```bash
+# Linux (systemd): run as a normal user with sudo access
+scripts/deploy.sh
+
+# Windows service: run from an elevated PowerShell
+powershell -ExecutionPolicy Bypass -File scripts\deploy.ps1
+```
+
+- **First run:** creates the service user/folders, a default config, installs the binary and starts the service. Then open <http://127.0.0.1:8080>, create the admin account and back up `master.key`.
+- **Later runs (update):** `git pull --ff-only`, rebuild, stop, swap the binary, start. If the new version doesn't start, the previous binary is restored automatically. An unchanged version is skipped.
+- **Options:** `--no-pull`, `--force`, `--skip-web` (`-NoPull`, `-Force`, `-SkipWeb` for PowerShell).
+
+Existing config, `master.key` and data are never touched by an update.
+
 Installation as a systemd service or Windows service, hardening notes, reverse proxy setup and backing up Vaultory itself are covered in [`docs/deployment.md`](docs/deployment.md) (written in Indonesian). The unit file is in [`deploy/vaultory.service`](deploy/vaultory.service).
 
 ## Project layout

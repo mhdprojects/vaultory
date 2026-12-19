@@ -12,6 +12,79 @@ Vaultory adalah satu binary (frontend ter-embed, SQLite pure Go, tanpa CGO). Bin
   tool di lokasi lain → isi `tool_dir`.
 - Port default `127.0.0.1:8080`. Untuk akses jaringan gunakan reverse proxy HTTPS (lihat di bawah).
 
+## Cara cepat: install dan update dengan script
+
+Cara termudah: clone repo di server, lalu jalankan satu script. Script yang sama dipakai untuk install pertama
+dan untuk setiap update; ia memilih sendiri (layanan belum ada → install, sudah ada → update).
+
+Prasyarat tambahan di server (karena build dilakukan di server): `git`, `go` (versi sesuai `go.mod`), dan
+`node`/`npm` (tidak perlu bila memakai `--skip-web`/`-SkipWeb`). Prasyarat tool dump di atas tetap berlaku.
+
+### Linux (systemd) — `scripts/deploy.sh`
+
+Jalankan sebagai user biasa yang memiliki checkout dan punya `sudo` (git dan build berjalan sebagai user itu,
+hanya langkah pemasangan yang memakai sudo).
+
+```bash
+# Install pertama
+git clone <url-repo> ~/vaultory && cd ~/vaultory
+scripts/deploy.sh
+
+# Update berikutnya (dari folder checkout yang sama)
+scripts/deploy.sh
+```
+
+Yang dilakukan `install`: membuat user `vaultory`, `/var/lib/vaultory` dan `/etc/vaultory`, menyalin
+`config.example.yaml` ke `/etc/vaultory/config.yaml` (bila belum ada), memasang binary ke
+`/usr/local/bin/vaultory` dan unit systemd, lalu `enable --now`.
+
+Yang dilakukan `update`: `git pull --ff-only` → build frontend dan binary (layanan lama masih berjalan) →
+stop layanan → ganti binary (yang lama disimpan sebagai `/usr/local/bin/vaultory.prev`) → start → cek layanan
+tetap aktif beberapa detik. Bila gagal start, binary lama dipulihkan otomatis dan script keluar dengan error.
+Bila versi hasil build sama dengan yang terpasang, update dilewati.
+
+Opsi: `--no-pull` (jangan git pull), `--force` (pasang ulang walau versi sama), `--skip-web` (pakai `web/dist`
+yang ada). Bisa juga dipanggil eksplisit: `scripts/deploy.sh install` / `scripts/deploy.sh update`.
+
+### Windows (service) — `scripts\deploy.ps1`
+
+Buka **PowerShell sebagai Administrator** di folder checkout. Jangan clone ke folder yang dipakai sebagai
+lokasi instalasi; binary dipasang ke `C:\Program Files\Vaultory` dan data ke `C:\ProgramData\Vaultory`.
+
+```powershell
+# Install pertama
+git clone <url-repo> C:\src\vaultory; cd C:\src\vaultory
+powershell -ExecutionPolicy Bypass -File scripts\deploy.ps1
+
+# Update berikutnya (dari folder checkout yang sama)
+powershell -ExecutionPolicy Bypass -File scripts\deploy.ps1
+```
+
+`install` membuat folder, `config.yaml` minimal (`data_dir` absolut), mengunci ACL **sebelum** start pertama,
+mendaftarkan layanan `Vaultory` (auto start, restart otomatis saat gagal), lalu start. `update` melakukan
+`git pull --ff-only`, build, stop, ganti binary (cadangan `vaultory.exe.prev`), start, dan rollback bila
+layanan tidak stabil. Opsi: `-NoPull`, `-Force`, `-SkipWeb`, `-Action install|update`.
+
+### Setelah install pertama
+
+1. Buka `http://127.0.0.1:8080` (atau lewat reverse proxy) dan buat akun admin.
+2. **Backup `master.key`** di tempat terpisah (lihat peringatan di bawah).
+3. Sesuaikan config bila perlu (`/etc/vaultory/config.yaml` atau `C:\ProgramData\Vaultory\config.yaml`), mis.
+   `server.public_url` di belakang reverse proxy, lalu restart layanan. Script tidak menimpa config yang ada.
+4. Linux: tambahkan folder tujuan akun storage lokal ke `ReadWritePaths=` (lihat catatan unit di bawah).
+
+### Catatan
+
+- Update harus dijalankan dari checkout yang sama dan `git pull` memakai `--ff-only`: bila ada perubahan lokal
+  yang konflik atau history menyimpang, pull gagal dan tidak ada yang berubah. Selesaikan dulu secara manual.
+- Server harus bisa mengakses remote git (kredensial/SSH key milik user yang menjalankan script).
+- Migrasi database berjalan otomatis saat layanan start versi baru. Eksekusi yang sedang berjalan saat stop
+  ditandai *interrupted* dan dilanjutkan otomatis. Rollback binary tidak membatalkan migrasi, jadi backup
+  `vaultory.db` (lihat bagian akhir) sebelum update besar.
+- Config, `master.key`, dan data tidak disentuh oleh update; hanya binary (dan unit systemd di Linux) yang diganti.
+- Langkah manual di bawah ini tetap berlaku bila Anda memakai binary rilis dari `scripts/build.*` tanpa
+  build di server.
+
 ## Konfigurasi dan master key
 
 `config.yaml` (semua kunci opsional):
