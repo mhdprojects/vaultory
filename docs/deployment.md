@@ -157,6 +157,50 @@ Catatan unit (`deploy/vaultory.service`):
 - `TimeoutStopSec=60` di atas shutdown graceful (~35 detik terburuk); eksekusi yang berjalan ditandai
   *interrupted* dan dilanjutkan otomatis pada start berikutnya.
 
+### Permission folder storage lokal (Ubuntu/Linux)
+
+Provider storage `local` membuat folder dengan mode `0700` dan file backup (ZIP) dengan mode `0600`
+(`internal/storage/local/local.go`, konstanta `dirPerm`/`filePerm`). Mode file di-`chmod` eksplisit, jadi tidak
+terpengaruh `UMask`. Artinya hanya user `vaultory` (dan root) yang bisa mengakses hasil backup. Langkah menyiapkan
+folder tujuan, misalnya `/var/backups/vaultory`:
+
+1. Pastikan user service. `deploy/vaultory.service` memakai `User=vaultory`; cek dengan
+   `systemctl cat vaultory | grep -E '^(User|Group)'`.
+2. Buat folder dan set owner. Folder yang sudah ada **tidak** diubah modenya oleh Vaultory, jadi set manual:
+   ```bash
+   sudo install -d -o vaultory -g vaultory -m 0700 /var/backups/vaultory
+   ```
+3. Izinkan penulisan di sandbox systemd (karena `ProtectSystem=strict`):
+   ```bash
+   sudo systemctl edit vaultory
+   # [Service]
+   # ReadWritePaths=-/var/backups/vaultory
+   sudo systemctl daemon-reload && sudo systemctl restart vaultory
+   ```
+4. Untuk disk eksternal/NFS/NAS, pastikan mount tidak `ro` (`mount | grep /mnt/backup`) dan owner/permission di
+   sisi mount mengizinkan user `vaultory` menulis.
+5. Daftarkan akun storage Local di UI dengan base path tersebut, lalu klik **Test**. Test membuat folder dan menulis
+   file uji sehingga langsung memverifikasi permission.
+6. Verifikasi dari terminal:
+   ```bash
+   sudo -u vaultory touch /var/backups/vaultory/.tes && sudo -u vaultory rm /var/backups/vaultory/.tes && echo OK
+   ls -ld /var/backups/vaultory      # drwx------ vaultory vaultory
+   ls -l  /var/backups/vaultory      # -rw------- vaultory vaultory ... *.zip  (setelah backup pertama)
+   ```
+
+Troubleshooting:
+
+| Gejala | Penyebab umum | Solusi |
+|---|---|---|
+| `permission denied` | Owner folder bukan `vaultory` | Ulangi langkah 2; cek `journalctl -u vaultory -n 50` |
+| `read-only file system` | Path belum ada di `ReadWritePaths=`, atau mount `ro` | Langkah 3 dan 4 |
+| Unit gagal start, status `226/NAMESPACE` | Path di `ReadWritePaths=` belum ada tanpa awalan `-` | Pakai `-/path` atau buat/mount foldernya |
+
+Bila user/proses lain (mis. `rsync` dari user `backup`) perlu membaca hasil backup, mode `0700`/`0600` akan
+menghalanginya. Pilihan paling sederhana: jalankan proses tersebut sebagai user `vaultory`, atau jalankan
+`sudo` untuk membaca. Menambah grup/ACL pada folder saja **tidak cukup** karena file tetap `0600` (chmod eksplisit
+menutup akses grup dan ACL); mengubah ini memerlukan perubahan `filePerm` di kode.
+
 ## Instalasi Windows (service)
 
 Layanan berjalan sebagai `LocalSystem`, jadi folder binary dan data **wajib** dikunci. Jangan memasang di folder

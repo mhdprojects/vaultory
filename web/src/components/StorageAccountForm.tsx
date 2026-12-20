@@ -80,6 +80,59 @@ function GDriveRedirectInfo() {
   );
 }
 
+/** Quote untuk shell POSIX: bungkus dengan petik tunggal sehingga path dari input tidak bisa menyisipkan perintah. */
+function shQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** Panduan permission folder untuk storage Local (Linux/systemd), dengan perintah siap salin berdasarkan path yang diisi. */
+function LocalPermissionInfo({ path }: { path: string }) {
+  const dir = path.trim() !== "" && path.trim().startsWith("/") ? path.trim() : "/var/backups/vaultory";
+  const q = shQuote(dir);
+  const commands = [
+    `sudo install -d -o vaultory -g vaultory -m 0700 ${q}`,
+    `sudo systemctl edit vaultory   # tambahkan: [Service]  ReadWritePaths=-${dir}`,
+    `sudo systemctl daemon-reload && sudo systemctl restart vaultory`,
+  ].join("\n");
+  const [copied, setCopied] = useState<"ok" | "fail" | null>(null);
+
+  async function copy() {
+    setCopied((await copyText(commands)) ? "ok" : "fail");
+    setTimeout(() => setCopied(null), 2000);
+  }
+
+  return (
+    <div className="space-y-2 rounded-md border bg-slate-50 p-2.5 text-xs text-slate-600">
+      <p className="text-sm font-medium text-slate-700">Folder permissions</p>
+      <ul className="list-disc space-y-1 pl-4">
+        <li>
+          Vaultory creates folders with mode <code>0700</code> and backup files with <code>0600</code>, so only the user running the service
+          can read them. An existing folder keeps its current mode.
+        </li>
+        <li>
+          The folder must be writable by that user (<code>vaultory</code> in the bundled systemd unit). On Windows, grant the service
+          account Modify rights on the folder.
+        </li>
+        <li>
+          On Linux with the bundled unit (<code>ProtectSystem=strict</code>), the folder must also be listed in <code>ReadWritePaths=</code>,
+          otherwise writes fail with “read-only file system”.
+        </li>
+        <li>
+          Another user or process that needs to read the backups will be blocked by <code>0600</code>; run it as the service user.
+        </li>
+        <li>
+          Use <strong>Test connection</strong> to verify: it creates the folder and writes a probe file.
+        </li>
+      </ul>
+      <p className="font-medium text-slate-700">Ubuntu / systemd setup</p>
+      <pre className="overflow-x-auto whitespace-pre rounded bg-white p-2 font-mono text-[11px] text-slate-800">{commands}</pre>
+      <Button type="button" variant="outline" size="sm" onClick={copy}>
+        {copied === "ok" ? "Copied" : copied === "fail" ? "Copy failed" : "Copy commands"}
+      </Button>
+    </div>
+  );
+}
+
 /** A host key presented by an SFTP server, waiting for explicit user confirmation. */
 interface PresentedKey {
   fingerprint: string;
@@ -360,6 +413,7 @@ export function StorageAccountForm({ account, onClose }: { account: StorageAccou
             <p className="text-sm text-amber-700">Without certificate verification the connection can be intercepted.</p>
           )}
           {provider === "gdrive" && <GDriveRedirectInfo />}
+          {provider === "local" && <LocalPermissionInfo path={String(values.base_path ?? "")} />}
 
           {test.data && (
             <div role="status" className={`rounded-md border p-2 text-sm ${test.data.ok ? "text-green-700" : "text-red-600"}`}>
