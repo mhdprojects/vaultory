@@ -59,9 +59,10 @@ func NewRouter(d Deps) http.Handler {
 			r.Post("/setup", ah.setup)
 			r.Post("/login", ah.login)
 			r.Group(func(r chi.Router) {
-				r.Use(requireAuth(d.Auth))
+				r.Use(requireAuth(d.Auth, true))
 				r.Post("/logout", ah.logout)
 				r.Get("/me", ah.me)
+				r.Post("/change-password", ah.changePassword)
 			})
 		})
 

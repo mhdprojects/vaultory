@@ -178,3 +178,66 @@ func TestLoginFailuresAndRateLimit(t *testing.T) {
 		t.Fatalf("different IP must still work: %v", err)
 	}
 }
+
+func TestSetupDefaultPasswordMustChange(t *testing.T) {
+	ctx := context.Background()
+
+	svc := newService(t)
+	u, _, err := svc.Setup(ctx, "admin", DefaultPassword)
+	if err != nil || !u.MustChangePassword {
+		t.Fatalf("default password must require change: %+v %v", u, err)
+	}
+
+	svc2 := newService(t)
+	u2, tok, err := svc2.Setup(ctx, "admin", "a-long-password")
+	if err != nil || u2.MustChangePassword {
+		t.Fatalf("custom password must not require change: %+v %v", u2, err)
+	}
+	if got, _ := svc2.Authenticate(ctx, tok); got.MustChangePassword {
+		t.Fatal("session user must not require change")
+	}
+}
+
+func TestChangePassword(t *testing.T) {
+	svc := newService(t)
+	ctx := context.Background()
+	u, tokKeep, err := svc.Setup(ctx, "admin", DefaultPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tokOther, err := svc.Login(ctx, "1.1.1.1", "admin", DefaultPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name, cur, next string
+		want            error
+	}{
+		{"too short", DefaultPassword, "short", ErrInvalidInput},
+		{"default again", DefaultPassword, DefaultPassword, ErrWeakPassword},
+		{"same as current", "a-long-password-1", "a-long-password-1", ErrWeakPassword},
+		{"wrong current", "wrong-password", "brand-new-password", ErrInvalidCredentials},
+	}
+	for _, c := range cases {
+		if err := svc.ChangePassword(ctx, "2.2.2.2", u, tokKeep, c.cur, c.next); !errors.Is(err, c.want) {
+			t.Fatalf("%s: got %v want %v", c.name, err, c.want)
+		}
+	}
+
+	if err := svc.ChangePassword(ctx, "3.3.3.3", u, tokKeep, DefaultPassword, "brand-new-password"); err != nil {
+		t.Fatalf("change: %v", err)
+	}
+	if got, err := svc.Authenticate(ctx, tokKeep); err != nil || got.MustChangePassword {
+		t.Fatalf("kept session: %+v %v", got, err)
+	}
+	if _, err := svc.Authenticate(ctx, tokOther); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other session must be revoked: %v", err)
+	}
+	if _, _, err := svc.Login(ctx, "4.4.4.4", "admin", DefaultPassword); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("old password must fail: %v", err)
+	}
+	if lu, _, err := svc.Login(ctx, "4.4.4.4", "admin", "brand-new-password"); err != nil || lu.MustChangePassword {
+		t.Fatalf("new password login: %+v %v", lu, err)
+	}
+}

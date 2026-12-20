@@ -78,6 +78,8 @@ export interface AuthStatus {
 export interface User {
   id: string;
   username: string;
+  /** True while the password was never changed from the default; the server blocks other endpoints. */
+  must_change_password?: boolean;
 }
 /** Validation in internal/auth/service.go (minUsername/maxUsername/minPassword). */
 export const AUTH_LIMITS = { minUsername: 3, maxUsername: 64, minPassword: 10 } as const;

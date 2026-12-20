@@ -78,3 +78,42 @@ func (h authHandlers) logout(w http.ResponseWriter, r *http.Request) {
 func (h authHandlers) me(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, http.StatusOK, userFrom(r))
 }
+
+type changePasswordInput struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+func (h authHandlers) changePassword(w http.ResponseWriter, r *http.Request) {
+	var in changePasswordInput
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		writeError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+	err = h.svc.ChangePassword(r.Context(), ip, userFrom(r), c.Value, in.CurrentPassword, in.NewPassword)
+	switch {
+	case errors.Is(err, auth.ErrInvalidInput):
+		writeError(w, r, http.StatusUnprocessableEntity, "validation", "new password must be at least 10 characters")
+	case errors.Is(err, auth.ErrWeakPassword):
+		writeError(w, r, http.StatusUnprocessableEntity, "weak_password",
+			"new password must differ from the current and default password")
+	case errors.Is(err, auth.ErrRateLimited):
+		writeError(w, r, http.StatusTooManyRequests, "rate_limited", "too many failed attempts, try again later")
+	case errors.Is(err, auth.ErrInvalidCredentials):
+		writeError(w, r, http.StatusUnprocessableEntity, "invalid_current_password", "current password is incorrect")
+	case err != nil:
+		writeError(w, r, http.StatusInternalServerError, "internal", "internal error")
+	default:
+		u := userFrom(r)
+		u.MustChangePassword = false
+		writeJSON(w, r, http.StatusOK, u)
+	}
+}

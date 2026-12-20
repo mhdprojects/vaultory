@@ -12,11 +12,11 @@ import (
 func TestStoreCreateFirstUserOnly(t *testing.T) {
 	s := NewStore(dbtest.New(t))
 	ctx := context.Background()
-	u, err := s.CreateFirstUser(ctx, "admin", "hash1")
+	u, err := s.CreateFirstUser(ctx, "admin", "hash1", true)
 	if err != nil || u.Username != "admin" || u.ID == "" {
 		t.Fatalf("first user: %+v %v", u, err)
 	}
-	if _, err := s.CreateFirstUser(ctx, "other", "hash2"); !errors.Is(err, ErrSetupDone) {
+	if _, err := s.CreateFirstUser(ctx, "other", "hash2", true); !errors.Is(err, ErrSetupDone) {
 		t.Fatalf("second user must fail with ErrSetupDone, got %v", err)
 	}
 	n, _ := s.CountUsers(ctx)
@@ -28,7 +28,7 @@ func TestStoreCreateFirstUserOnly(t *testing.T) {
 func TestStoreUserByUsername(t *testing.T) {
 	s := NewStore(dbtest.New(t))
 	ctx := context.Background()
-	s.CreateFirstUser(ctx, "admin", "H")
+	s.CreateFirstUser(ctx, "admin", "H", true)
 	u, hash, err := s.UserByUsername(ctx, "admin")
 	if err != nil || u.Username != "admin" || hash != "H" {
 		t.Fatalf("got %+v %q %v", u, hash, err)
@@ -41,7 +41,7 @@ func TestStoreUserByUsername(t *testing.T) {
 func TestStoreSessionLifecycle(t *testing.T) {
 	s := NewStore(dbtest.New(t))
 	ctx := context.Background()
-	u, _ := s.CreateFirstUser(ctx, "admin", "H")
+	u, _ := s.CreateFirstUser(ctx, "admin", "H", true)
 
 	tok, err := s.CreateSession(ctx, u.ID, time.Hour)
 	if err != nil || tok == "" {
@@ -68,7 +68,7 @@ func TestStoreSessionLifecycle(t *testing.T) {
 func TestStoreExpiredSession(t *testing.T) {
 	s := NewStore(dbtest.New(t))
 	ctx := context.Background()
-	u, _ := s.CreateFirstUser(ctx, "admin", "H")
+	u, _ := s.CreateFirstUser(ctx, "admin", "H", true)
 	tok, _ := s.CreateSession(ctx, u.ID, time.Hour)
 	s.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
 	if _, err := s.UserBySession(ctx, tok); !errors.Is(err, ErrNotFound) {

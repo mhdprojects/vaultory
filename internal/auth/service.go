@@ -12,7 +12,11 @@ var (
 	ErrInvalidCredentials = errors.New("auth: invalid credentials")
 	ErrRateLimited        = errors.New("auth: too many failed attempts")
 	ErrInvalidInput       = errors.New("auth: invalid input")
+	ErrWeakPassword       = errors.New("auth: password not allowed")
 )
+
+// DefaultPassword adalah password bawaan (dev); memakainya tidak dianggap "sudah diganti".
+const DefaultPassword = "password-dev-123"
 
 const (
 	minUsername = 3
@@ -77,7 +81,7 @@ func (s *Service) Setup(ctx context.Context, username, password string) (User, s
 	if err != nil {
 		return User{}, "", err
 	}
-	u, err := s.store.CreateFirstUser(ctx, username, hash)
+	u, err := s.store.CreateFirstUser(ctx, username, hash, password != DefaultPassword)
 	if err != nil {
 		return User{}, "", err
 	}
@@ -119,6 +123,26 @@ func (s *Service) checkCredentials(ctx context.Context, ip, username, password s
 	}
 	s.limiter.Reset(ip)
 	return u, nil
+}
+
+// ChangePassword mengganti password user setelah memverifikasi password lama.
+// Memakai limiter login yang sama agar password lama tak bisa ditebak lewat endpoint ini.
+// Sesi lain milik user dicabut; sesi dengan keepToken dipertahankan.
+func (s *Service) ChangePassword(ctx context.Context, ip string, u User, keepToken, current, next string) error {
+	if len(next) < minPassword {
+		return ErrInvalidInput
+	}
+	if next == DefaultPassword || next == current {
+		return ErrWeakPassword
+	}
+	if _, err := s.checkCredentials(ctx, ip, u.Username, current); err != nil {
+		return err
+	}
+	hash, err := HashPassword(next)
+	if err != nil {
+		return err
+	}
+	return s.store.UpdatePassword(ctx, u.ID, hash, keepToken)
 }
 
 func (s *Service) Logout(ctx context.Context, token string) error {

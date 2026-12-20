@@ -71,3 +71,10 @@ test("a previously cached auth error is re-checked instead of bouncing to login"
   expect(await screen.findByText("protected")).toBeInTheDocument();
   expect(screen.queryByText("login page")).not.toBeInTheDocument();
 });
+
+test("forces the change-password screen while the default password is in use", async () => {
+  vi.spyOn(api, "get").mockResolvedValue({ id: "u1", username: "admin", must_change_password: true });
+  renderGuard();
+  expect(await screen.findByRole("heading", { name: "Change your password" })).toBeInTheDocument();
+  expect(screen.queryByText("protected")).not.toBeInTheDocument();
+});

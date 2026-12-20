@@ -30,7 +30,10 @@ func requireCSRF(next http.Handler) http.Handler {
 	})
 }
 
-func requireAuth(svc *auth.Service) func(http.Handler) http.Handler {
+// requireAuth memvalidasi sesi. Kecuali allowMustChange=true, user yang masih wajib ganti
+// password ditolak 403 (dipaksa di server, bukan hanya di UI).
+func requireAuth(svc *auth.Service, allowMustChange ...bool) func(http.Handler) http.Handler {
+	allow := len(allowMustChange) > 0 && allowMustChange[0]
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			c, err := r.Cookie(sessionCookieName)
@@ -41,6 +44,10 @@ func requireAuth(svc *auth.Service) func(http.Handler) http.Handler {
 			u, err := svc.Authenticate(r.Context(), c.Value)
 			if err != nil {
 				writeError(w, r, http.StatusUnauthorized, "unauthorized", "authentication required")
+				return
+			}
+			if u.MustChangePassword && !allow {
+				writeError(w, r, http.StatusForbidden, "password_change_required", "password change required")
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, u)))

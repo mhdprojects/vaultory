@@ -3,6 +3,8 @@ import { Navigate, Outlet, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type User } from "@/lib/api";
 import { useEventStream } from "@/lib/events";
+import ChangePasswordForm from "@/components/ChangePasswordForm";
+import { Button } from "@/components/ui/button";
 
 export const ME_KEY = ["me"] as const;
 
@@ -31,6 +33,16 @@ export default function RequireAuth() {
     return () => window.removeEventListener("vaultory:unauthorized", onUnauthorized);
   }, [nav, qc]);
 
+  async function signOut() {
+    try {
+      await api.post("/auth/logout");
+    } catch {
+      // Session already gone: leaving is still the right outcome.
+    }
+    qc.clear();
+    nav("/login", { replace: true });
+  }
+
   // A cached error from an earlier visit is being re-checked: wait instead of bouncing to /login.
   if (me.isPending || (me.isError && me.isFetching)) {
     return (
@@ -40,5 +52,22 @@ export default function RequireAuth() {
     );
   }
   if (me.isError) return <Navigate to="/login" replace />;
+  // Password never changed from the default: nothing else is usable until it is (the API enforces it too).
+  if (me.data?.must_change_password) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50">
+        <div className="w-96 space-y-4 rounded-lg border bg-white p-6 shadow-sm">
+          <h1 className="text-xl font-semibold">Change your password</h1>
+          <p className="text-sm text-slate-600">
+            You are using the default password. Choose a new one to continue.
+          </p>
+          <ChangePasswordForm />
+          <Button type="button" variant="ghost" size="sm" className="w-full" onClick={signOut}>
+            Sign out
+          </Button>
+        </div>
+      </div>
+    );
+  }
   return <Outlet />;
 }
