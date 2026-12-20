@@ -95,6 +95,7 @@ function LocalPermissionInfo({ path }: { path: string }) {
     `sudo systemctl daemon-reload && sudo systemctl restart vaultory`,
   ].join("\n");
   const [copied, setCopied] = useState<"ok" | "fail" | null>(null);
+  const [open, setOpen] = useState(false);
 
   async function copy() {
     setCopied((await copyText(commands)) ? "ok" : "fail");
@@ -102,34 +103,53 @@ function LocalPermissionInfo({ path }: { path: string }) {
   }
 
   return (
-    <div className="space-y-2 rounded-md border bg-slate-50 p-2.5 text-xs text-slate-600">
-      <p className="text-sm font-medium text-slate-700">Folder permissions</p>
-      <ul className="list-disc space-y-1 pl-4">
-        <li>
-          Vaultory creates folders with mode <code>0700</code> and backup files with <code>0600</code>, so only the user running the service
-          can read them. An existing folder keeps its current mode.
-        </li>
-        <li>
-          The folder must be writable by that user (<code>vaultory</code> in the bundled systemd unit). On Windows, grant the service
-          account Modify rights on the folder.
-        </li>
-        <li>
-          On Linux with the bundled unit (<code>ProtectSystem=strict</code>), the folder must also be listed in <code>ReadWritePaths=</code>,
-          otherwise writes fail with “read-only file system”.
-        </li>
-        <li>
-          Another user or process that needs to read the backups will be blocked by <code>0600</code>; run it as the service user.
-        </li>
-        <li>
-          Use <strong>Test connection</strong> to verify: it creates the folder and writes a probe file.
-        </li>
-      </ul>
-      <p className="font-medium text-slate-700">Ubuntu / systemd setup</p>
-      <pre className="overflow-x-auto whitespace-pre rounded bg-white p-2 font-mono text-[11px] text-slate-800">{commands}</pre>
-      <Button type="button" variant="outline" size="sm" onClick={copy}>
-        {copied === "ok" ? "Copied" : copied === "fail" ? "Copy failed" : "Copy commands"}
+    <>
+      <Button type="button" variant="outline" size="sm" onClick={() => setOpen(true)}>
+        Folder permission guide
       </Button>
-    </div>
+      {open && (
+        <Dialog open onOpenChange={setOpen}>
+          <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+            <DialogHeader>
+              <DialogTitle>Folder permission guide</DialogTitle>
+              <DialogDescription>What the Local storage folder needs so Vaultory can write backups to it.</DialogDescription>
+            </DialogHeader>
+            <div className="space-y-3 text-sm text-slate-600">
+              <ul className="list-disc space-y-1 pl-4">
+                <li>
+                  Vaultory creates folders with mode <code>0700</code> and backup files with <code>0600</code>, so only the user running the
+                  service can read them. An existing folder keeps its current mode.
+                </li>
+                <li>
+                  The folder must be writable by that user (<code>vaultory</code> in the bundled systemd unit). On Windows, grant the service
+                  account Modify rights on the folder.
+                </li>
+                <li>
+                  On Linux with the bundled unit (<code>ProtectSystem=strict</code>), the folder must also be listed in{" "}
+                  <code>ReadWritePaths=</code>, otherwise writes fail with “read-only file system”.
+                </li>
+                <li>
+                  Another user or process that needs to read the backups will be blocked by <code>0600</code>; run it as the service user.
+                </li>
+                <li>
+                  Use <strong>Test connection</strong> to verify: it creates the folder and writes a probe file.
+                </li>
+              </ul>
+              <p className="font-medium text-slate-700">Ubuntu / systemd setup</p>
+              <pre className="overflow-x-auto whitespace-pre rounded bg-slate-50 p-2 font-mono text-[11px] text-slate-800">{commands}</pre>
+              <Button type="button" variant="outline" size="sm" onClick={copy}>
+                {copied === "ok" ? "Copied" : copied === "fail" ? "Copy failed" : "Copy commands"}
+              </Button>
+            </div>
+            <DialogFooter>
+              <Button type="button" onClick={() => setOpen(false)}>
+                Close
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+    </>
   );
 }
 
