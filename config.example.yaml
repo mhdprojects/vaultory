@@ -25,6 +25,9 @@ worker:
   retry_initial_delay_seconds: 30   # jeda awal; naik eksponensial
   retry_max_delay_seconds: 900      # batas atas jeda
   poll_interval_ms: 2000            # interval polling antrean (>= 10)
+  staging_retention_days: 7         # default lama file artifact lokal (staging) disimpan sebelum dihapus (1-36500).
+                                    # Bisa diubah dari UI (menu Settings) tanpa restart; nilai di UI menang atas file ini.
+                                    # Retensi file di destination diatur per job (keep_last / keep_days).
 
 health:
   max_concurrent: 4                 # pengecekan koneksi paralel (>= 1)

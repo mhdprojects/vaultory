@@ -12,6 +12,7 @@ const nav = [
   ["/executions", "Executions"],
   ["/connections", "Databases"],
   ["/storage", "Storage"],
+  ["/settings", "Settings"],
 ] as const;
 
 export default function Layout() {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -46,7 +47,15 @@ type WorkerConfig struct {
 	RetryAttempts            int `yaml:"retry_attempts"`
 	RetryInitialDelaySeconds int `yaml:"retry_initial_delay_seconds"`
 	RetryMaxDelaySeconds     int `yaml:"retry_max_delay_seconds"`
-	PollIntervalMillis       int `yaml:"poll_interval_ms"` // interval polling antrean oleh worker (default 2000)
+	PollIntervalMillis       int `yaml:"poll_interval_ms"`       // interval polling antrean oleh worker (default 2000)
+	StagingRetentionDays     int `yaml:"staging_retention_days"` // lama file artifact di staging disimpan sebelum dihapus (default 7)
+}
+
+const maxStagingRetentionDays = 36500
+
+// StagingMaxAge: usia maksimum artifact staging dari eksekusi yang sudah berakhir.
+func (c *Config) StagingMaxAge() time.Duration {
+	return time.Duration(c.Worker.StagingRetentionDays) * 24 * time.Hour
 }
 
 type HealthConfig struct {
@@ -64,6 +73,7 @@ func Default() Config {
 			RetryInitialDelaySeconds: 30,
 			RetryMaxDelaySeconds:     900,
 			PollIntervalMillis:       2000,
+			StagingRetentionDays:     7,
 		},
 		Health: HealthConfig{MaxConcurrent: 4, RetentionDays: 7},
 	}
@@ -114,6 +124,9 @@ func (c *Config) validate() error {
 	}
 	if c.Worker.PollIntervalMillis < 10 {
 		return fmt.Errorf("worker.poll_interval_ms must be >= 10")
+	}
+	if c.Worker.StagingRetentionDays < 1 || c.Worker.StagingRetentionDays > maxStagingRetentionDays {
+		return fmt.Errorf("worker.staging_retention_days must be between 1 and %d", maxStagingRetentionDays)
 	}
 	if c.Health.MaxConcurrent < 1 {
 		return fmt.Errorf("health.max_concurrent must be >= 1")

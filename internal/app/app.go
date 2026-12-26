@@ -168,7 +168,15 @@ func Run(ctx context.Context, cfg *config.Config, version string, log *slog.Logg
 	}
 	monitor := health.NewMonitor(connStore, healthSvc, healthStore, cfg.Health.MaxConcurrent, cfg.Health.RetentionDays, log)
 	maint := &worker.Maintenance{Exec: execStore, Retention: retSvc, StagingDir: stagingDir,
-		PurgeSessions: authStore.PurgeExpired, PruneHealth: monitor.Prune, Log: log}
+		StagingMaxAge: cfg.StagingMaxAge(), PurgeSessions: authStore.PurgeExpired, PruneHealth: monitor.Prune, Log: log,
+		StagingMaxAgeFn: func(ctx context.Context) time.Duration {
+			// dibaca tiap siklus: perubahan dari halaman Settings berlaku tanpa restart
+			days, err := settingsStore.StagingRetentionDays(ctx, cfg.Worker.StagingRetentionDays)
+			if err != nil {
+				log.Error("read staging retention setting; using config default", "error", err, "days", days)
+			}
+			return time.Duration(days) * 24 * time.Hour
+		}}
 	bg.Add(2)
 	go func() { defer bg.Done(); monitor.Run(workCtx) }()
 	go func() { defer bg.Done(); maint.Run(workCtx) }()
@@ -178,6 +186,7 @@ func Run(ctx context.Context, cfg *config.Config, version string, log *slog.Logg
 		Handler: api.NewRouter(api.Deps{
 			Auth: authSvc, Accounts: accountSvc, Connections: connStore, Jobs: jobStore, Execs: execStore,
 			Health: healthSvc, Retention: retSvc, Dashboard: dash, Hub: hub, Pool: pool,
+			Settings: settingsStore, StagingRetentionDefault: cfg.Worker.StagingRetentionDays,
 			Version: version, PublicURL: cfg.Server.PublicURL, SPA: api.NewSPA(dist)}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,

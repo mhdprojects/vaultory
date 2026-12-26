@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 	_ "time/tzdata" // embed IANA database so LoadLocation works on Windows
 )
@@ -13,6 +14,16 @@ import (
 const (
 	KeyMissedRunPolicy = "missed_run_policy" // PolicyRunOnce (default) | PolicySkip
 	KeyTimezone        = "default_timezone"  // IANA name, default "UTC"
+
+	// KeyStagingRetentionDays: lama (hari) artifact staging lokal disimpan sebelum dihapus. Bila belum diset,
+	// dipakai default dari config (worker.staging_retention_days).
+	KeyStagingRetentionDays = "staging_retention_days"
+)
+
+// Batas retensi staging (hari), dipakai juga oleh validasi config dan UI.
+const (
+	MinStagingRetentionDays = 1
+	MaxStagingRetentionDays = 36500
 )
 
 const (
@@ -43,6 +54,12 @@ func validate(key, value string) error {
 		}
 		if _, err := time.LoadLocation(value); err != nil {
 			return fmt.Errorf("%w: %s: unknown timezone %q", ErrInvalidValue, key, value)
+		}
+	case KeyStagingRetentionDays:
+		n, err := strconv.Atoi(value)
+		if err != nil || n < MinStagingRetentionDays || n > MaxStagingRetentionDays {
+			return fmt.Errorf("%w: %s must be a whole number between %d and %d", ErrInvalidValue, key,
+				MinStagingRetentionDays, MaxStagingRetentionDays)
 		}
 	default:
 		return fmt.Errorf("%w: %q", ErrUnknownKey, key)
@@ -78,4 +95,26 @@ func (s *Store) MissedRunPolicy(ctx context.Context) (string, error) {
 // Timezone returns the default IANA timezone (default "UTC").
 func (s *Store) Timezone(ctx context.Context) (string, error) {
 	return s.Get(ctx, KeyTimezone, defaultTimezone)
+}
+
+// StagingRetentionDays mengembalikan retensi staging (hari); def bila belum diset. Nilai tersimpan yang tidak valid
+// (korup) mengembalikan def beserta error, agar pemanggil tidak pernah memakai retensi 0.
+func (s *Store) StagingRetentionDays(ctx context.Context, def int) (int, error) {
+	v, err := s.Get(ctx, KeyStagingRetentionDays, "")
+	if err != nil {
+		return def, err
+	}
+	if v == "" {
+		return def, nil
+	}
+	if err := validate(KeyStagingRetentionDays, v); err != nil {
+		return def, err
+	}
+	n, _ := strconv.Atoi(v)
+	return n, nil
+}
+
+// SetStagingRetentionDays memvalidasi (1..MaxStagingRetentionDays) lalu menyimpan.
+func (s *Store) SetStagingRetentionDays(ctx context.Context, days int) error {
+	return s.Set(ctx, KeyStagingRetentionDays, strconv.Itoa(days))
 }

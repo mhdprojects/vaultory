@@ -174,3 +174,34 @@ func TestMaintenanceRecoversPanickingTask(t *testing.T) {
 		t.Fatalf("tasks after a panicking task must still run, pruned=%d", pruned)
 	}
 }
+
+func TestMaintenanceStagingMaxAgeFnOverridesAndFallsBack(t *testing.T) {
+	store, _ := poolStore(t)
+	ctx := context.Background()
+	staging := t.TempDir()
+	now := time.Date(2026, 6, 15, 0, 0, 0, 0, time.UTC)
+
+	store.SetClock(func() time.Time { return now.Add(-3 * 24 * time.Hour) })
+	e, _ := store.Enqueue(ctx, "j1", domain.TriggerManual, true)
+	store.Claim(ctx)
+	dir := filepath.Join(staging, e.ID)
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "x.zip"), []byte("z"), 0o644)
+	if _, err := store.SaveArtifact(ctx, executions.Artifact{ExecutionID: e.ID, FileName: "x.zip", SizeBytes: 1, SHA256: testSHA, StagingPath: filepath.Join(dir, "x.zip")}); err != nil {
+		t.Fatal(err)
+	}
+	store.Finish(ctx, e.ID, domain.StatusFailed, "x", 0, 0)
+
+	days := 7 * 24 * time.Hour
+	m := &Maintenance{Exec: store, StagingDir: staging, Log: quietLog(), Now: func() time.Time { return now },
+		StagingMaxAgeFn: func(context.Context) time.Duration { return days }}
+	m.RunOnce(ctx)
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatal("3-day-old artifact must be kept with 7-day retention")
+	}
+	days = 2 * 24 * time.Hour // diubah dari UI: berlaku di siklus berikutnya tanpa restart
+	m.RunOnce(ctx)
+	if _, err := os.Stat(dir); err == nil {
+		t.Fatal("artifact must be purged after retention shortened to 2 days")
+	}
+}

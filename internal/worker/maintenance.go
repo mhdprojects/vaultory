@@ -74,11 +74,14 @@ type Maintenance struct {
 	Retention     Sweeper
 	StagingDir    string
 	StagingMaxAge time.Duration // default 7 hari bila 0
-	PurgeSessions func(ctx context.Context) error
-	PruneHealth   func(ctx context.Context) error
-	Interval      time.Duration // default 6 jam bila 0
-	Log           *slog.Logger
-	Now           func() time.Time
+	// StagingMaxAgeFn (opsional) dibaca di setiap siklus sehingga perubahan dari UI berlaku tanpa restart.
+	// Mengembalikan <= 0 → pakai StagingMaxAge.
+	StagingMaxAgeFn func(ctx context.Context) time.Duration
+	PurgeSessions   func(ctx context.Context) error
+	PruneHealth     func(ctx context.Context) error
+	Interval        time.Duration // default 6 jam bila 0
+	Log             *slog.Logger
+	Now             func() time.Time
 }
 
 // RunOnce menjalankan semua tugas pemeliharaan. Panic di satu tugas dicatat dan dipulihkan tanpa melewatkan
@@ -89,7 +92,12 @@ func (m *Maintenance) RunOnce(ctx context.Context) {
 		log = slog.Default()
 	}
 	maxAge := m.StagingMaxAge
-	if maxAge == 0 {
+	if m.StagingMaxAgeFn != nil {
+		if d := m.StagingMaxAgeFn(ctx); d > 0 {
+			maxAge = d
+		}
+	}
+	if maxAge <= 0 {
 		maxAge = 7 * 24 * time.Hour
 	}
 	now := m.Now

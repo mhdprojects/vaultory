@@ -27,7 +27,7 @@ function renderLayout() {
 
 test("renders navigation, the signed-in user and the page", () => {
   renderLayout();
-  for (const name of ["Dashboard", "Jobs", "Executions", "Databases", "Storage"]) {
+  for (const name of ["Dashboard", "Jobs", "Executions", "Databases", "Storage", "Settings"]) {
     expect(screen.getByRole("link", { name })).toBeInTheDocument();
   }
   expect(screen.getByText("admin")).toBeInTheDocument();

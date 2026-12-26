@@ -9,6 +9,7 @@ import Jobs from "@/pages/Jobs";
 import JobWizard from "@/pages/JobWizard";
 import Executions from "@/pages/Executions";
 import ExecutionDetailPage from "@/pages/ExecutionDetail";
+import Settings from "@/pages/Settings";
 
 // Key the wizard by job id so /jobs/new -> /jobs/:id (or one job to another) starts from a fresh instance
 // instead of reusing seeded state from the previous route.
@@ -34,6 +35,7 @@ export default function App() {
           <Route path="jobs/:id" element={<JobWizardRoute />} />
           <Route path="executions" element={<Executions />} />
           <Route path="executions/:id" element={<ExecutionDetailPage />} />
+          <Route path="settings" element={<Settings />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Route>

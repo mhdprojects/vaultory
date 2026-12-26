@@ -310,6 +310,16 @@ export function jobToInput(j: Job, patch: Partial<JobInput> = {}): JobInput {
   return { ...out, ...patch };
 }
 
+// ---- settings (internal/api/handlers_settings.go; GET/PUT /settings) ----
+export interface AppSettings {
+  /** How long (days) staged local artifacts are kept before being deleted. */
+  staging_retention_days: number;
+  /** Value from config.yaml (worker.staging_retention_days), used until changed here. */
+  staging_retention_days_default: number;
+  staging_retention_days_min: number;
+  staging_retention_days_max: number;
+}
+
 // ---- retention (internal/retention/service.go; GET /jobs/{id}/retention-preview returns Candidate[]) ----
 export interface RetentionCandidate {
   destination_id: string;

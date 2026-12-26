@@ -153,3 +153,32 @@ func TestTimezoneTzdata(t *testing.T) {
 		t.Fatal(fmt.Errorf("Asia/Jakarta must load: %w", err))
 	}
 }
+
+func TestStagingRetentionDays(t *testing.T) {
+	s := New(dbtest.New(t))
+	ctx := context.Background()
+	if got, err := s.StagingRetentionDays(ctx, 7); err != nil || got != 7 {
+		t.Fatalf("unset must fall back to default: %d %v", got, err)
+	}
+	if err := s.SetStagingRetentionDays(ctx, 30); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.StagingRetentionDays(ctx, 7); got != 30 {
+		t.Fatalf("after set = %d", got)
+	}
+	for _, bad := range []int{0, -1, MaxStagingRetentionDays + 1} {
+		if err := s.SetStagingRetentionDays(ctx, bad); !errors.Is(err, ErrInvalidValue) {
+			t.Errorf("Set(%d) err = %v, want ErrInvalidValue", bad, err)
+		}
+	}
+	if got, _ := s.StagingRetentionDays(ctx, 7); got != 30 {
+		t.Fatalf("invalid value changed stored value: %d", got)
+	}
+	// nilai korup di DB tidak boleh membuat retensi jadi 0: pakai default + error
+	if _, err := s.db.ExecContext(ctx, `UPDATE settings SET value='abc' WHERE key=?`, KeyStagingRetentionDays); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.StagingRetentionDays(ctx, 7); err == nil || got != 7 {
+		t.Fatalf("corrupt value: got %d err %v, want default 7 + error", got, err)
+	}
+}

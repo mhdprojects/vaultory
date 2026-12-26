@@ -17,6 +17,7 @@ import (
 	"vaultory/internal/health"
 	"vaultory/internal/jobs"
 	"vaultory/internal/retention"
+	"vaultory/internal/settings"
 )
 
 // WorkPool adalah bagian worker pool yang dipakai API (dipenuhi *worker.Pool).
@@ -34,6 +35,9 @@ type Deps struct {
 	Health      *health.Service
 	Retention   *retention.Service
 	Dashboard   *dashboard.Service
+	Settings    *settings.Store
+	// StagingRetentionDefault: retensi staging (hari) dari config, dipakai bila belum diubah lewat UI.
+	StagingRetentionDefault int
 	Hub         *events.Hub
 	Pool        WorkPool
 	Version     string
@@ -78,7 +82,7 @@ func NewRouter(d Deps) http.Handler {
 					r.Post("/", sh.create)
 					r.Post("/test", sh.testInput)
 					r.Post("/sftp-hostkey", sh.sftpHostKey)
-						r.Get("/gdrive/redirect-uri", sh.gdriveRedirectURI)
+					r.Get("/gdrive/redirect-uri", sh.gdriveRedirectURI)
 					r.Route("/{id}", func(r chi.Router) {
 						r.Get("/", sh.get)
 						r.Put("/", sh.update)
@@ -147,6 +151,11 @@ func NewRouter(d Deps) http.Handler {
 			if d.Execs != nil {
 				eh := executionHandlers{execs: d.Execs}
 				r.Get("/artifacts", eh.artifacts)
+			}
+			if d.Settings != nil {
+				sh := settingsHandlers{store: d.Settings, stagingDefault: d.StagingRetentionDefault}
+				r.Get("/settings", sh.get)
+				r.Put("/settings", sh.update)
 			}
 			if d.Dashboard != nil {
 				r.Get("/dashboard", dashboardHandler(d.Dashboard))

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestDefaults(t *testing.T) {
@@ -152,5 +153,38 @@ func TestWorkerPollValidated(t *testing.T) {
 	cfg.Worker.PollIntervalMillis = 5
 	if err := cfg.validate(); err == nil {
 		t.Fatal("poll interval below 10ms must be rejected")
+	}
+}
+
+func TestStagingRetentionDefault(t *testing.T) {
+	if got := Default().Worker.StagingRetentionDays; got != 7 {
+		t.Fatalf("default staging retention = %d, want 7", got)
+	}
+}
+
+func TestStagingRetentionFromYAML(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(p, []byte("worker:\n  staging_retention_days: 30\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Worker.StagingRetentionDays != 30 {
+		t.Fatalf("got %d want 30", cfg.Worker.StagingRetentionDays)
+	}
+	if cfg.StagingMaxAge() != 30*24*time.Hour {
+		t.Fatalf("StagingMaxAge = %v", cfg.StagingMaxAge())
+	}
+}
+
+func TestStagingRetentionValidated(t *testing.T) {
+	for _, d := range []int{0, -1, 36501} {
+		cfg := Default()
+		cfg.Worker.StagingRetentionDays = d
+		if err := cfg.validate(); err == nil {
+			t.Fatalf("staging_retention_days=%d must be rejected", d)
+		}
 	}
 }
