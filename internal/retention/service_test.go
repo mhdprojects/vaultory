@@ -63,7 +63,9 @@ func newEnv(t *testing.T, policy jobs.Input) *env {
 	db := dbtest.New(t)
 	box, _ := secret.NewBox(bytes.Repeat([]byte{4}, 32))
 	accStore := accounts.NewStore(db, box)
-	acc, err := accStore.Create(context.Background(), accounts.Input{Name: "local", Provider: accounts.ProviderLocal})
+	// retensi akun dinonaktifkan di helper ini agar test lama hanya menguji kebijakan job; lihat account_retention_test.go
+	off := 0
+	acc, err := accStore.Create(context.Background(), accounts.Input{Name: "local", Provider: accounts.ProviderLocal, RetentionDays: &off})
 	if err != nil {
 		t.Fatal(err)
 	}

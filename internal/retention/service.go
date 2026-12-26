@@ -85,12 +85,22 @@ func (s *Service) lockJob(ctx context.Context, jobID string) (func(), error) {
 	}
 }
 
-// candidates mengelompokkan objek sukses per akun, lalu menerapkan kebijakan per kelompok.
-func (s *Service) candidates(ctx context.Context, j jobs.Job) ([]Candidate, error) {
-	p := policyOf(j)
-	if !p.Active() {
-		return nil, nil
+// effectivePolicy menggabungkan kebijakan job dengan retensi akun storage. keep_last hanya dari job.
+// Umur maksimum: keep_days milik job bila diset (lebih spesifik, menang), jika tidak retensi akun
+// (accountDays > 0; 0 = nonaktif).
+func effectivePolicy(job Policy, accountDays int) Policy {
+	p := job
+	if p.KeepDays == nil && accountDays > 0 {
+		d := accountDays
+		p.KeepDays = &d
 	}
+	return p
+}
+
+// candidates mengelompokkan objek sukses per akun, lalu menerapkan kebijakan efektif per kelompok
+// (kebijakan job + retensi akun). Hanya objek yang tercatat di database Vaultory yang pernah dipertimbangkan.
+func (s *Service) candidates(ctx context.Context, j jobs.Job) ([]Candidate, error) {
+	jobPolicy := policyOf(j)
 	objs, err := s.exec.SuccessfulObjects(ctx, j.ID)
 	if err != nil {
 		return nil, err
@@ -105,6 +115,14 @@ func (s *Service) candidates(ctx context.Context, j jobs.Job) ([]Candidate, erro
 	}
 	var out []Candidate
 	for _, accID := range order {
+		accDays, err := s.accounts.RetentionDays(ctx, accID)
+		if err != nil {
+			return nil, fmt.Errorf("account %s retention: %w", accID, err)
+		}
+		p := effectivePolicy(jobPolicy, accDays)
+		if !p.Active() {
+			continue
+		}
 		group := byAccount[accID]
 		items := make([]Item, len(group))
 		byID := map[string]executions.ObjectRef{}
@@ -250,7 +268,7 @@ func (s *Service) deleteOne(ctx context.Context, prov storage.Provider, c Candid
 	return s.exec.MarkDestDeleted(ctx, c.DestID)
 }
 
-// Sweep menerapkan retention pada semua job yang punya kebijakan; mengembalikan total objek terhapus.
+// Sweep menerapkan retention pada semua job (kebijakan job dan/atau retensi akun storage-nya); mengembalikan total objek terhapus.
 // Kegagalan satu job tidak menghentikan job lain; error digabung. Pembatalan ctx menghentikan sweep.
 func (s *Service) Sweep(ctx context.Context) (int, error) {
 	all, err := s.jobs.List(ctx)
@@ -262,9 +280,6 @@ func (s *Service) Sweep(ctx context.Context) (int, error) {
 	for _, j := range all {
 		if err := ctx.Err(); err != nil {
 			return total, err
-		}
-		if !policyOf(j).Active() {
-			continue
 		}
 		res, err := s.Apply(ctx, j.ID)
 		total += res.Deleted

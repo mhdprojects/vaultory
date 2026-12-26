@@ -370,3 +370,69 @@ func TestConcurrentUpdatesKeepAllSecrets(t *testing.T) {
 		t.Fatal("RecordTest lost")
 	}
 }
+
+func TestRetentionDaysDefaultAndUpdate(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+	a, err := s.Create(ctx, gdriveInput("g", "t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.RetentionDays != DefaultRetentionDays || DefaultRetentionDays != 7 {
+		t.Fatalf("default retention = %d, want 7", a.RetentionDays)
+	}
+	if a.Public().RetentionDays != 7 {
+		t.Fatal("public view must expose retention_days")
+	}
+
+	in := gdriveInput("g", "")
+	thirty := 30
+	in.RetentionDays = &thirty
+	if a, err = s.Update(ctx, a.ID, in); err != nil || a.RetentionDays != 30 {
+		t.Fatalf("update to 30: %d %v", a.RetentionDays, err)
+	}
+	// nil pada update = tidak diubah (klien lama yang tidak mengirim field ini)
+	in.RetentionDays = nil
+	if a, err = s.Update(ctx, a.ID, in); err != nil || a.RetentionDays != 30 {
+		t.Fatalf("nil must keep 30: %d %v", a.RetentionDays, err)
+	}
+	// 0 = nonaktif (tidak pernah dihapus)
+	zero := 0
+	in.RetentionDays = &zero
+	if a, err = s.Update(ctx, a.ID, in); err != nil || a.RetentionDays != 0 {
+		t.Fatalf("0 disables: %d %v", a.RetentionDays, err)
+	}
+	if d, err := s.RetentionDays(ctx, a.ID); err != nil || d != 0 {
+		t.Fatalf("RetentionDays = %d %v", d, err)
+	}
+}
+
+func TestRetentionDaysValidation(t *testing.T) {
+	s, _ := newStore(t)
+	ctx := context.Background()
+	for _, bad := range []int{-1, MaxRetentionDays + 1} {
+		in := gdriveInput("bad", "t")
+		in.RetentionDays = &bad
+		if _, err := s.Create(ctx, in); !errors.Is(err, ErrInvalid) {
+			t.Errorf("create with %d: err = %v, want ErrInvalid", bad, err)
+		}
+	}
+	max := MaxRetentionDays
+	in := gdriveInput("ok", "t")
+	in.RetentionDays = &max
+	if a, err := s.Create(ctx, in); err != nil || a.RetentionDays != MaxRetentionDays {
+		t.Fatalf("max accepted: %v %v", a.RetentionDays, err)
+	}
+}
+
+func TestRetentionDaysUnreadableSecretsStillReadable(t *testing.T) {
+	s, db := newStore(t)
+	ctx := context.Background()
+	a, _ := s.Create(ctx, gdriveInput("g", "t"))
+	if _, err := db.Exec(`UPDATE storage_accounts SET secrets_enc='garbage' WHERE id=?`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := s.RetentionDays(ctx, a.ID); err != nil || d != 7 {
+		t.Fatalf("must not need secrets: %d %v", d, err)
+	}
+}

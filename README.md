@@ -9,7 +9,7 @@ Vaultory is a self-hosted, single-binary backup tool. It backs up **PostgreSQL, 
 - **Destinations:** Local disk, FTP/FTPS, SFTP, Google Drive, AWS S3 and Cloudflare R2.
 - **Multiple accounts per provider** (e.g. two Google Drive accounts, several FTP servers). Each job can upload to several destinations, with independent status and retry per destination.
 - **Scheduling and execution:** cron schedules, manual runs, a persistent queue, a worker pool, exponential-backoff retries, cancellation and crash recovery (interrupted runs resume on restart).
-- **Retention policies** to prune old backups on each destination.
+- **Retention policies** to prune old backups on each destination: per storage account (default 7 days, `0` = keep forever; the newest backup of each job is always kept) and optionally per job (`keep last` / `keep days`, which override the account setting).
 - **Database health checks**, scheduled and on demand, with history on the dashboard.
 - **Live updates** in the UI via Server-Sent Events.
 - **Security:** single admin account (Argon2id), credentials encrypted at rest with AES-256-GCM, loopback-only by default, external commands run without a shell and passwords never appear on command lines.

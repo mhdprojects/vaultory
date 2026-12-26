@@ -629,8 +629,9 @@ function RetentionPanel({ job, unsaved }: { job: Job; unsaved: boolean }) {
         Retention cleanup
       </h2>
       <p className="text-sm text-slate-600">
-        Retention runs automatically after each successful backup. You can preview and apply it now using the{" "}
-        <b>saved</b> settings ({hasPolicy ? retentionText(String(job.retention_keep_last ?? ""), String(job.retention_keep_days ?? "")) : "no policy set"}).
+        Retention runs automatically after each successful backup. Each storage account also deletes backups older than
+        its own retention (set on the Storage page; a job&apos;s keep days overrides it). You can preview and apply it now
+        using the <b>saved</b> settings (this job: {hasPolicy ? retentionText(String(job.retention_keep_last ?? ""), String(job.retention_keep_days ?? "")) : "no own policy"}).
       </p>
       {unsaved && (
         <p className="rounded-md border border-amber-200 bg-amber-50 p-2 text-sm text-amber-800">
@@ -640,7 +641,7 @@ function RetentionPanel({ job, unsaved }: { job: Job; unsaved: boolean }) {
       <Button
         type="button"
         variant="outline"
-        disabled={unsaved || !hasPolicy || preview.isFetching || apply.isPending}
+        disabled={unsaved || preview.isFetching || apply.isPending}
         onClick={() => {
           setResult(null);
           apply.reset();

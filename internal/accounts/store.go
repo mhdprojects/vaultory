@@ -53,7 +53,7 @@ func NewStore(db *sql.DB, box *secret.Box) *Store { return &Store{db: db, box: b
 
 const maxNameLen = 64
 
-const cols = `id, name, provider, config_json, secrets_enc, created_at, updated_at, last_test_at, last_test_ok, last_test_message`
+const cols = `id, name, provider, config_json, secrets_enc, created_at, updated_at, last_test_at, last_test_ok, last_test_message, retention_days`
 
 func (s *Store) encrypt(sec storage.Secrets) (string, error) {
 	if sec.IsEmpty() {
@@ -85,7 +85,7 @@ func (s *Store) scan(row interface{ Scan(...any) error }, tolerant bool) (Accoun
 	var prov, cfg, enc, created, updated string
 	var testAt sql.NullString
 	var testOK sql.NullInt64
-	if err := row.Scan(&a.ID, &a.Name, &prov, &cfg, &enc, &created, &updated, &testAt, &testOK, &a.LastTestMessage); err != nil {
+	if err := row.Scan(&a.ID, &a.Name, &prov, &cfg, &enc, &created, &updated, &testAt, &testOK, &a.LastTestMessage, &a.RetentionDays); err != nil {
 		return Account{}, err
 	}
 	a.Provider = Provider(prov)
@@ -165,6 +165,9 @@ func validate(in Input) (name, cfg string, err error) {
 	if !json.Valid([]byte(cfg)) || json.Unmarshal([]byte(cfg), &obj) != nil || obj == nil {
 		return "", "", fmt.Errorf("%w: config must be a JSON object", ErrInvalid)
 	}
+	if in.RetentionDays != nil && (*in.RetentionDays < 0 || *in.RetentionDays > MaxRetentionDays) {
+		return "", "", fmt.Errorf("%w: retention_days must be between 0 and %d (0 = never delete)", ErrInvalid, MaxRetentionDays)
+	}
 	return name, cfg, nil
 }
 
@@ -206,9 +209,13 @@ func (s *Store) Create(ctx context.Context, in Input) (Account, error) {
 	}
 	id := uuid.NewString()
 	now := domain.FormatTime(s.now())
+	days := DefaultRetentionDays
+	if in.RetentionDays != nil {
+		days = *in.RetentionDays
+	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO storage_accounts(id,name,provider,config_json,secrets_enc,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`,
-		id, name, string(in.Provider), cfg, enc, now, now)
+		`INSERT INTO storage_accounts(id,name,provider,config_json,secrets_enc,created_at,updated_at,retention_days) VALUES(?,?,?,?,?,?,?,?)`,
+		id, name, string(in.Provider), cfg, enc, now, now, days)
 	if isUnique(err) {
 		return Account{}, ErrNameTaken
 	}
@@ -219,6 +226,16 @@ func (s *Store) Create(ctx context.Context, in Input) (Account, error) {
 }
 
 func (s *Store) Get(ctx context.Context, id string) (Account, error) { return s.get(ctx, id, false) }
+
+// RetentionDays membaca retensi akun tanpa mendekripsi rahasia (tetap bisa dibaca walau rahasia korup).
+func (s *Store) RetentionDays(ctx context.Context, id string) (int, error) {
+	var d int
+	err := s.db.QueryRowContext(ctx, `SELECT retention_days FROM storage_accounts WHERE id = ?`, id).Scan(&d)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	return d, err
+}
 
 // get: bila tolerant, rahasia yang tidak terbaca tidak menggagalkan (Secrets kosong, SecretsUnreadable true).
 func (s *Store) get(ctx context.Context, id string, tolerant bool) (Account, error) {
@@ -272,9 +289,13 @@ func (s *Store) Update(ctx context.Context, id string, in Input) (Account, error
 		if err != nil {
 			return err
 		}
+		days := cur.RetentionDays // nil = tidak diubah
+		if in.RetentionDays != nil {
+			days = *in.RetentionDays
+		}
 		_, err = c.ExecContext(ctx,
-			`UPDATE storage_accounts SET name=?, config_json=?, secrets_enc=?, updated_at=? WHERE id=?`,
-			name, cfg, enc, domain.FormatTime(s.now()), id)
+			`UPDATE storage_accounts SET name=?, config_json=?, secrets_enc=?, retention_days=?, updated_at=? WHERE id=?`,
+			name, cfg, enc, days, domain.FormatTime(s.now()), id)
 		if isUnique(err) {
 			return ErrNameTaken
 		}

@@ -165,6 +165,8 @@ export interface StorageAccount {
   config: Record<string, unknown>;
   secrets_set: Record<string, boolean>;
   secrets_unreadable: boolean;
+  /** Backups in this account older than this many days are deleted automatically; 0 = never. */
+  retention_days: number;
   created_at: string;
   updated_at: string;
   last_test_ok: boolean | null;
@@ -309,6 +311,9 @@ export function jobToInput(j: Job, patch: Partial<JobInput> = {}): JobInput {
   else out.files_config = j.files_config as FilesConfig;
   return { ...out, ...patch };
 }
+
+/** Bounds for StorageAccount.retention_days (internal/accounts/model.go). */
+export const ACCOUNT_RETENTION = { default: 7, max: 36500 } as const;
 
 // ---- settings (internal/api/handlers_settings.go; GET/PUT /settings) ----
 export interface AppSettings {

@@ -89,6 +89,11 @@ function AccountRow({ a, onEdit, onDelete }: { a: StorageAccount; onEdit: () => 
           {a.name} <span className="text-xs text-slate-500">{PROVIDERS[a.provider]?.label ?? a.provider}</span>
         </div>
         {summary && <div className="truncate text-sm text-slate-500">{summary}</div>}
+        <div className="text-xs text-slate-500">
+          {a.retention_days > 0
+            ? `Backups older than ${a.retention_days} ${a.retention_days === 1 ? "day" : "days"} are deleted automatically`
+            : "Backups are never deleted automatically"}
+        </div>
         {a.secrets_unreadable && (
           <div className="mt-1 text-sm text-amber-700">Stored credentials cannot be decrypted; edit the account to re-enter them.</div>
         )}

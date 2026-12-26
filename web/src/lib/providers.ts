@@ -166,6 +166,16 @@ export interface AccountPayload {
   provider: Provider;
   config: Record<string, unknown>;
   secrets: Record<string, string>;
+  /** Account-level retention in days (0 = never delete). Set by the form, not by buildPayload. */
+  retention_days?: number;
+}
+
+/** Parses the retention field: a whole number 0..36500, or null when invalid. */
+export function parseRetention(raw: string): number | null {
+  const t = raw.trim();
+  if (t === "" || !/^\d+$/.test(t)) return null;
+  const n = Number(t);
+  return n <= 36500 ? n : null;
 }
 
 /**

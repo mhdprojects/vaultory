@@ -243,3 +243,44 @@ func TestGDriveCallbackNeverReflectsProviderError(t *testing.T) {
 		t.Fatalf("location %q", loc)
 	}
 }
+
+func TestAccountRetentionDaysAPI(t *testing.T) {
+	e, c := accountsEnv(t)
+	withDays := func(t *testing.T, name string, days string) string {
+		return strings.Replace(localBody(t, name), `"secrets":{}`, `"secrets":{},"retention_days":`+days, 1)
+	}
+	data := func(r resp) map[string]any { d, _ := r.Body["data"].(map[string]any); return d }
+
+	// tanpa field → default 7
+	r := e.do(t, "POST", "/api/v1/storage-accounts", localBody(t, "a"), true, c)
+	if r.Code != 201 || data(r)["retention_days"] != float64(7) {
+		t.Fatalf("default: %d %v", r.Code, r.Body)
+	}
+	id := data(r)["id"].(string)
+
+	// ubah per akun
+	r = e.do(t, "PUT", "/api/v1/storage-accounts/"+id, withDays(t, "a", "30"), true, c)
+	if r.Code != 200 || data(r)["retention_days"] != float64(30) {
+		t.Fatalf("update to 30: %d %v", r.Code, r.Body)
+	}
+	// klien yang tidak mengirim field: tidak berubah
+	if r = e.do(t, "PUT", "/api/v1/storage-accounts/"+id, localBody(t, "a"), true, c); data(r)["retention_days"] != float64(30) {
+		t.Fatalf("omitted must keep 30: %d %v", r.Code, r.Body)
+	}
+	// 0 = nonaktif
+	if r = e.do(t, "PUT", "/api/v1/storage-accounts/"+id, withDays(t, "a", "0"), true, c); r.Code != 200 || data(r)["retention_days"] != float64(0) {
+		t.Fatalf("0: %d %v", r.Code, r.Body)
+	}
+	// invalid → 422, nilai tidak berubah
+	for _, bad := range []string{"-1", "36501"} {
+		if r = e.do(t, "PUT", "/api/v1/storage-accounts/"+id, withDays(t, "a", bad), true, c); r.Code != 422 {
+			t.Errorf("retention_days=%s: %d, want 422", bad, r.Code)
+		}
+	}
+	if r = e.do(t, "POST", "/api/v1/storage-accounts", withDays(t, "b", "-5"), true, c); r.Code != 422 {
+		t.Errorf("create with -5: %d, want 422", r.Code)
+	}
+	if r = e.do(t, "GET", "/api/v1/storage-accounts/"+id, "", false, c); data(r)["retention_days"] != float64(0) {
+		t.Fatalf("get: %v", r.Body)
+	}
+}

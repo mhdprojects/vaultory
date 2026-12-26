@@ -36,7 +36,7 @@ func TestMigrateCreatesTablesAndIsIdempotent(t *testing.T) {
 		}
 	}
 	var v int
-	if err := db.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&v); err != nil || v != 2 {
+	if err := db.QueryRow(`SELECT count(*) FROM schema_migrations`).Scan(&v); err != nil || v != 3 {
 		t.Errorf("schema_migrations rows = %d, err=%v", v, err)
 	}
 }

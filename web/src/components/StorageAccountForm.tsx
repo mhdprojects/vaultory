@@ -1,11 +1,12 @@
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, type Provider, type StorageAccount, type StorageTestResult } from "@/lib/api";
+import { ACCOUNT_RETENTION, api, type Provider, type StorageAccount, type StorageTestResult } from "@/lib/api";
 import {
   PROVIDERS,
   PROVIDER_KEYS,
   buildPayload,
   defaultValues,
+  parseRetention,
   validateAccount,
   valuesFromConfig,
   visibleFields,
@@ -169,6 +170,8 @@ export function StorageAccountForm({ account, onClose }: { account: StorageAccou
     account ? { ...valuesFromConfig(account.provider, account.config ?? {}), name: account.name } : { ...defaultValues("local"), name: "" },
   );
   const [errors, setErrors] = useState<FieldErrors>({});
+  // Kept apart from `values`: provider changes reset those, but retention is account-level, not provider-level.
+  const [retentionDays, setRetentionDays] = useState(String(account?.retention_days ?? ACCOUNT_RETENTION.default));
   const [presented, setPresented] = useState<PresentedKey | null>(null);
   // Bumped whenever the SFTP target (host/port/provider) changes; a scan or test started for an older target
   // must not offer its host key for trust.
@@ -236,6 +239,9 @@ export function StorageAccountForm({ account, onClose }: { account: StorageAccou
 
   function check(): boolean {
     const errs = validateAccount(provider, values, { secretsSet });
+    if (parseRetention(retentionDays) === null) {
+      errs.retention_days = `Enter a whole number of days between 0 and ${ACCOUNT_RETENTION.max}`;
+    }
     setErrors(errs);
     return Object.keys(errs).length === 0;
   }
@@ -269,7 +275,7 @@ export function StorageAccountForm({ account, onClose }: { account: StorageAccou
   function submit(e: FormEvent) {
     e.preventDefault();
     if (busy || !check()) return;
-    save.mutate(buildPayload(provider, values));
+    save.mutate({ ...buildPayload(provider, values), retention_days: parseRetention(retentionDays) ?? ACCOUNT_RETENTION.default });
   }
 
   const aria = (key: string, hint?: string) => ({
@@ -426,6 +432,31 @@ export function StorageAccountForm({ account, onClose }: { account: StorageAccou
             isEdit ? "The provider cannot be changed after creation." : undefined,
           )}
           {visibleFields(provider, values).map(renderField)}
+          {wrap(
+            "retention_days",
+            "Keep backups for (days)",
+            <Input
+              id="acct-retention_days"
+              type="number"
+              inputMode="numeric"
+              min={0}
+              max={ACCOUNT_RETENTION.max}
+              step={1}
+              value={retentionDays}
+              className="w-32"
+              onChange={(e) => {
+                setRetentionDays(e.target.value);
+                setErrors((er) => {
+                  if (!er.retention_days) return er;
+                  const next = { ...er };
+                  delete next.retention_days;
+                  return next;
+                });
+              }}
+              {...aria("retention_days", "x")}
+            />,
+            "Backups in this account older than this are deleted automatically (the newest backup of each job is always kept). 0 = never delete. A job's own \"keep days\" overrides this.",
+          )}
           {provider === "ftp" && values.tls_mode === "none" && (
             <p className="text-sm text-amber-700">Plain FTP sends the password and backups unencrypted.</p>
           )}

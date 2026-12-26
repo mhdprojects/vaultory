@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import StorageAccounts from "./StorageAccounts";
 import { api, ApiError } from "@/lib/api";
 
-const base = { created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", secrets_unreadable: false };
+const base = { created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", secrets_unreadable: false, retention_days: 7 };
 const accounts = [
   {
     ...base, id: "a1", name: "gdrive-1", provider: "gdrive", config: { client_id: "cid", folder_name: "Vaultory" },
@@ -120,7 +120,7 @@ test("SFTP: scanned host key must be explicitly trusted before saving", async ()
     expect(post).toHaveBeenCalledWith("/storage-accounts", {
       name: "nas2", provider: "sftp",
       config: { host: "sftp.local", port: 22, username: "bk", remote_dir: "/data", auth: "password", host_key_fingerprint: "SHA256:abc" },
-      secrets: { password: "s3cret" },
+      secrets: { password: "s3cret" }, retention_days: 7,
     }),
   );
   await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
@@ -142,9 +142,51 @@ test("edit never pre-fills secrets and omits blank ones; provider is fixed", asy
     expect(put).toHaveBeenCalledWith("/storage-accounts/a3", {
       name: "nas", provider: "sftp",
       config: { host: "h", port: 22, username: "u", remote_dir: "/backups", auth: "password", host_key_fingerprint: "SHA256:old" },
-      secrets: {},
+      secrets: {}, retention_days: 7,
     }),
   );
+});
+
+test("lists each account's retention", async () => {
+  vi.spyOn(api, "get").mockResolvedValue([accounts[0], { ...accounts[2], retention_days: 0 }, { ...accounts[1], retention_days: 1 }]);
+  renderPage();
+  expect(await screen.findByText("Backups older than 7 days are deleted automatically")).toBeInTheDocument();
+  expect(screen.getByText("Backups older than 1 day are deleted automatically")).toBeInTheDocument();
+  expect(screen.getByText("Backups are never deleted automatically")).toBeInTheDocument();
+});
+
+test("new account defaults to 7 days of retention and the value is editable per account", async () => {
+  vi.spyOn(api, "get").mockResolvedValue(accounts);
+  const put = vi.spyOn(api, "put").mockResolvedValue(accounts[2]);
+  renderPage();
+  await userEvent.click(await screen.findByRole("button", { name: "Edit nas" }));
+  const dialog = screen.getByRole("dialog");
+  const days = within(dialog).getByLabelText(/keep backups for/i);
+  expect(days).toHaveValue(7);
+  await userEvent.clear(days);
+  await userEvent.type(days, "30");
+  await userEvent.click(within(dialog).getByRole("button", { name: /^save/i }));
+  await waitFor(() => expect(put).toHaveBeenCalledWith("/storage-accounts/a3", expect.objectContaining({ retention_days: 30 })));
+});
+
+test("retention 0 is sent as 0 (never delete) and invalid values are rejected before saving", async () => {
+  vi.spyOn(api, "get").mockResolvedValue(accounts);
+  const put = vi.spyOn(api, "put").mockResolvedValue(accounts[2]);
+  renderPage();
+  await userEvent.click(await screen.findByRole("button", { name: "Edit nas" }));
+  const dialog = screen.getByRole("dialog");
+  const days = within(dialog).getByLabelText(/keep backups for/i);
+  for (const bad of ["", "-1", "2.5", "36501"]) {
+    await userEvent.clear(days);
+    if (bad) await userEvent.type(days, bad);
+    await userEvent.click(within(dialog).getByRole("button", { name: /^save/i }));
+    expect(await within(dialog).findByText(/whole number of days between 0 and 36500/i)).toBeInTheDocument();
+  }
+  expect(put).not.toHaveBeenCalled();
+  await userEvent.clear(days);
+  await userEvent.type(days, "0");
+  await userEvent.click(within(dialog).getByRole("button", { name: /^save/i }));
+  await waitFor(() => expect(put).toHaveBeenCalledWith("/storage-accounts/a3", expect.objectContaining({ retention_days: 0 })));
 });
 
 test("form Test sends the unsaved payload with account_id on edit and offers a presented host key", async () => {
